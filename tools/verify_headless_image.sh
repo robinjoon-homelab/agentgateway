@@ -81,7 +81,7 @@ openssl req -x509 -new -key "$work/root.key" -sha384 -days 2 \
   -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -addext "subjectKeyIdentifier=hash" -out "$work/root.crt"
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work/dynamic-ca/issuer.key" 2>/dev/null
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$work/dynamic-ca/issuer.key" 2>/dev/null
 openssl req -new -key "$work/dynamic-ca/issuer.key" -subj "/CN=CI Inspection Issuer" -out "$work/issuer.csr"
 cat >"$work/issuer.ext" <<'EXT'
 basicConstraints=critical,CA:TRUE,pathlen:0
@@ -124,14 +124,19 @@ status() {
 marker="verify-query-marker-$$"
 echo "Checking inspected connections, including an IP address without SNI"
 for url in "https://pypi.org/simple/pip/?$marker" "https://1.1.1.1/?$marker"; do
-  code="$(status "$url")"
+  curl -sS --proxy "$proxy" --cacert "$work/root.crt" --max-time 30 -o /dev/null \
+    -w '%{http_code}\n%{certs}' "$url" >"$work/peer.txt"
+  read -r code <"$work/peer.txt"
   echo "$code ${url%%\?*}"
-  [[ "$code" =~ ^[234][0-9][0-9]$ ]] || fail "$url should pass verification, got $code"
+  [[ "$code" =~ ^[23][0-9][0-9]$ ]] || fail "$url should pass verification, got $code"
+  # curl lists the leaf first, followed by the issuing CA.
+  openssl x509 -in "$work/peer.txt" -noout -text >"$work/leaf.txt"
+  grep -qF 'ASN1 OID: secp384r1' "$work/leaf.txt" || fail "$url did not present a P-384 leaf"
+  grep -qF 'Signature Algorithm: ecdsa-with-SHA384' "$work/leaf.txt" \
+    || fail "$url leaf signature was not ECDSA/SHA-384"
+  issuer="$(openssl x509 -in "$work/peer.txt" -noout -issuer -nameopt RFC2253)"
+  expect_equal "$url issuer" "$issuer" "issuer=CN=CI Inspection Issuer"
 done
-if ! curl -sSv --proxy "$proxy" --cacert "$work/root.crt" --max-time 30 -o /dev/null https://pypi.org/simple/pip/ 2>&1 \
-  | grep -q 'issuer:.*CI Inspection Issuer'; then
-  fail "the connection was not inspected by the issuer"
-fi
 
 echo "Checking that bad upstream certificates and loopback are rejected"
 for url in \
