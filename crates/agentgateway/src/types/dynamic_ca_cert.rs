@@ -51,7 +51,7 @@ impl DynamicCa {
 		params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
 		params.use_authority_key_identifier_extension = true;
 
-		let leaf_key = KeyPair::generate()?;
+		let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)?;
 		let leaf_cert = params.signed_by(&leaf_key, &self.issuer)?;
 
 		Ok((leaf_cert.der().to_vec(), leaf_key.serialize_der()))
@@ -390,7 +390,8 @@ mod tests {
 			.expect("generate root cert");
 		let root_issuer = Issuer::new(root_params, root_key);
 
-		let intermediate_key = KeyPair::generate().expect("generate intermediate key");
+		let intermediate_key =
+			KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("generate intermediate key");
 		let mut intermediate_params = ca_params("dynamic intermediate CA");
 		intermediate_params.use_authority_key_identifier_extension = true;
 		let intermediate_cert = intermediate_params
@@ -414,6 +415,12 @@ mod tests {
 			.expect("generate certified key");
 		assert_eq!(certified_key.cert.len(), 2);
 		assert_eq!(certified_key.cert[1].as_ref(), intermediate_der);
+		assert!(
+			certified_key
+				.key
+				.choose_scheme(&[rustls::SignatureScheme::ECDSA_NISTP384_SHA384])
+				.is_some()
+		);
 
 		let leaf_aki = authority_key_identifier(certified_key.cert[0].as_ref());
 		assert_eq!(leaf_aki, subject_key_identifier(&intermediate_der));
