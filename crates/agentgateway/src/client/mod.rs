@@ -973,6 +973,7 @@ mod tests {
 
 	#[test]
 	fn dynamic_backend_guard_covers_ip_targets_from_request_hosts() {
+		let blocked_cidrs = crate::BackendConfig::default().dynamic_backend_blocked_cidrs;
 		for host in [
 			"127.0.0.1",
 			"169.254.169.254",
@@ -988,8 +989,8 @@ mod tests {
 			};
 			assert!(
 				matches!(
-					check_not_loopback(addr),
-					Err(ProxyError::DynamicBackendLoopback)
+					check_dynamic_backend_address(addr, &blocked_cidrs),
+					Err(ProxyError::DynamicBackendAddressDenied)
 				),
 				"{host} must be denied"
 			);
@@ -998,7 +999,10 @@ mod tests {
 			let Target::Address(addr) = Target::from((host, 443)) else {
 				panic!("{host} should be an address");
 			};
-			assert!(check_not_loopback(addr).is_ok(), "{host} must be allowed");
+			assert!(
+				check_dynamic_backend_address(addr, &blocked_cidrs).is_ok(),
+				"{host} must be allowed"
+			);
 		}
 	}
 
