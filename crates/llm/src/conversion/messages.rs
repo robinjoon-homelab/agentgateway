@@ -319,11 +319,11 @@ pub fn translate_anthropic_error(
 
 /// Translate a Google error response into an Anthropic Messages error response.
 pub fn translate_google_error(bytes: &Bytes) -> Result<Bytes, AIError> {
-	let res = super::completions::parse_google_error(bytes)?;
+	let res = super::gemini::parse_google_error(bytes)?;
 	let m = messages::MessagesErrorResponse {
 		r#type: "error".to_string(),
 		error: messages::MessagesError {
-			r#type: super::completions::google_error_type(&res.error).to_string(),
+			r#type: super::gemini::google_error_type(res.error.status.as_deref()).to_string(),
 			message: res.error.message.clone(),
 		},
 	};
@@ -900,12 +900,17 @@ pub mod from_completions {
 			usage_lines: crate::types::messages::usage_lines(&resp.usage.iterations),
 			..Default::default()
 		});
+		let id = Some(strng::new(&resp.id));
+		let finish_reasons =
+			types::finish_reasons([resp.stop_reason.as_ref().and_then(types::serialize_str)]);
 		let openai = translate_response_internal(resp);
 		let passthrough = json::convert::<_, types::completions::Response>(&openai)
 			.map_err(AIError::ResponseParsing)?;
-		Ok(Box::new(super::super::ResponseWithProviderUsage {
+		Ok(Box::new(super::super::ProviderResponse {
 			response: passthrough,
-			provider_usage,
+			usage: provider_usage,
+			id,
+			finish_reasons,
 		}))
 	}
 
@@ -1044,6 +1049,27 @@ pub mod from_completions {
 		))
 	}
 
+	// Same shape as OpenAI's mid-stream error, which the SDKs raise on.
+	fn stream_error(error: messages::MessagesError) -> async_openai::error::WrappedError {
+		// Anthropic error type → OpenAI type and code.
+		let (r#type, code) = match error.r#type.as_str() {
+			"rate_limit_error" => ("rate_limit_error", Some("rate_limit_exceeded")),
+			"overloaded_error" => ("server_error", Some("server_is_overloaded")),
+			"billing_error" => ("insufficient_quota", Some("insufficient_quota")),
+			"api_error" => ("server_error", None),
+			other => (other, None),
+		};
+		async_openai::error::WrappedError {
+			error: async_openai::error::ApiError {
+				message: error.message,
+				r#type: Some(r#type.to_string()),
+				param: None,
+				code: code.map(str::to_string),
+				misalignment: None,
+			},
+		}
+	}
+
 	pub fn translate_stream(
 		b: Body,
 		buffer_limit: usize,
@@ -1077,23 +1103,25 @@ pub mod from_completions {
 		// https://docs.anthropic.com/en/docs/build-with-claude/streaming
 		let body = parse::sse::json_transform::<
 			messages::MessagesStreamEvent,
-			completions::StreamResponse,
+			completions::ChatStreamEvent,
 		>(b, buffer_limit, move |f| {
 			let mut mk = |mut choices: Vec<completions::ChatChoiceStream>,
 			              usage: Option<completions::Usage>| {
 				if let Some(first) = choices.first_mut() {
 					first.delta.role = pending_role.take();
 				}
-				Some(completions::StreamResponse {
-					id: message_id.clone().unwrap_or_else(|| "unknown".to_string()),
-					model: model.clone(),
-					object: "chat.completion.chunk".to_string(),
-					system_fingerprint: None,
-					service_tier: service_tier.clone(),
-					created,
-					choices,
-					usage,
-				})
+				Some(completions::ChatStreamEvent::Chunk(
+					completions::StreamResponse {
+						id: message_id.clone().unwrap_or_else(|| "unknown".to_string()),
+						model: model.clone(),
+						object: "chat.completion.chunk".to_string(),
+						system_fingerprint: None,
+						service_tier: service_tier.clone(),
+						created,
+						choices,
+						usage,
+					},
+				))
 			};
 			// ignore errors... what else can we do?
 			let f = f.ok()?;
@@ -1112,8 +1140,12 @@ pub mod from_completions {
 					service_tier = message.usage.service_tier.clone();
 					log.update(|r| {
 						usage_acc.apply(&mut r.response);
-						r.response.service_tier = message.usage.service_tier.as_deref().map(Into::into);
-						r.response.provider_model = Some(strng::new(&message.model))
+						r.response.service_tier = crate::types::messages::served_tier(
+							message.usage.service_tier.as_deref(),
+							message.usage.speed.as_deref(),
+						);
+						r.response.provider_model = Some(strng::new(&message.model));
+						r.response.response_id = message_id.as_deref().map(strng::new);
 					});
 					// no need to respond with anything yet
 					None
@@ -1230,6 +1262,9 @@ pub mod from_completions {
 						if let Some(completion) = completion.take() {
 							r.response.completion = Some(vec![completion]);
 						}
+						if let Some(reason) = &log_finish_reason {
+							r.response.set_finish_reason(0, reason.clone());
+						}
 						r.response.output_messages = tool_calls.take_output_messages(log_finish_reason.clone());
 					});
 					let choices = finish_reason.map_or_else(Vec::new, |finish_reason| {
@@ -1296,15 +1331,21 @@ pub mod from_completions {
 				},
 				messages::MessagesStreamEvent::Ping => None,
 				messages::MessagesStreamEvent::Error { error } => {
-					tracing::warn!(
-						"Messages stream error during completions translation: {}",
-						error.message
-					);
-					None
+					log.update(|r| {
+						if let Some(completion) = completion.take() {
+							r.response.completion = Some(vec![completion]);
+						}
+						if r.response.output_messages.is_none() {
+							r.response.output_messages = tool_calls.take_output_messages(None);
+						}
+					});
+					// Send the error instead of ending the stream as a success.
+					Some(completions::ChatStreamEvent::Error(stream_error(error)))
 				},
 			}
 		});
 
+		// [DONE] still follows the error; clients stop at the error.
 		parse::sse::append_done_on_success(body)
 	}
 }
@@ -1435,8 +1476,12 @@ pub fn passthrough_stream(
 				usage_acc = message.usage.accounting();
 				log.update(|r| {
 					usage_acc.apply(&mut r.response);
-					r.response.service_tier = message.usage.service_tier.as_deref().map(Into::into);
-					r.response.provider_model = Some(strng::new(&message.model))
+					r.response.service_tier = crate::types::messages::served_tier(
+						message.usage.service_tier.as_deref(),
+						message.usage.speed.as_deref(),
+					);
+					r.response.provider_model = Some(strng::new(&message.model));
+					r.response.response_id = Some(strng::new(&message.id));
 				});
 			},
 			messages::MessagesStreamEvent::ContentBlockStart {
@@ -1485,6 +1530,9 @@ pub fn passthrough_stream(
 					}
 					if let Some(c) = completion.take() {
 						r.response.completion = Some(vec![c]);
+					}
+					if let Some(reason) = &finish_reason {
+						r.response.set_finish_reason(0, reason.clone());
 					}
 					r.response.output_messages = tool_calls.take_output_messages(finish_reason.clone());
 				});

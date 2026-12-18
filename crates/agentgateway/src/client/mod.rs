@@ -13,6 +13,7 @@ use ::http::uri::{Authority, Scheme};
 use ::http::{HeaderName, HeaderValue};
 use agent_pool::pool::ExpectedCapacity;
 use agent_pool::rt::TokioIo;
+use ipnet::IpNet;
 use tracing::event;
 
 use crate::http::backendtls::VersionedBackendTLS;
@@ -319,6 +320,21 @@ struct Connector {
 	resolver: Arc<dns::CachedResolver>,
 }
 
+#[derive(Clone, Copy)]
+enum TargetResolution {
+	Resolved(SocketAddr),
+	Deferred,
+}
+
+impl TargetResolution {
+	fn socket_addr(self) -> SocketAddr {
+		match self {
+			Self::Resolved(address) => address,
+			Self::Deferred => SocketAddr::from(([0, 0, 0, 0], 0)),
+		}
+	}
+}
+
 async fn dial(
 	target: &Target,
 	ep: SocketAddr,
@@ -370,11 +386,12 @@ impl Connector {
 			},
 			Transport::Tunnel(_, tcfg) if tcfg.connect || tls.is_some() || !http => {
 				// Use CONNECT when required by the transport or explicitly configured.
-				let proxy_dst: SocketAddr = self
+				let proxy_dst = self
 					// Never skip resolution for the actually proxy itself
 					.resolve_target(false, &tcfg.target)
 					.await
-					.map_err(crate::http::Error::new)?;
+					.map_err(crate::http::Error::new)?
+					.socket_addr();
 				let dest = target.to_string();
 				// This is recursive but bounded: we cannot even tunnel to a tunnel
 				let con = Box::pin(self.connect(tcfg.target, proxy_dst, *tcfg.connection, false)).await?;
@@ -393,11 +410,12 @@ impl Connector {
 			},
 			Transport::Tunnel(_, tcfg) => {
 				// Tunnel case two: use absolute form for plaintext HTTP
-				let proxy_dst: SocketAddr = self
+				let proxy_dst = self
 					// Never skip resolution for the actually proxy itself
 					.resolve_target(false, &tcfg.target)
 					.await
-					.map_err(crate::http::Error::new)?;
+					.map_err(crate::http::Error::new)?
+					.socket_addr();
 				debug!("connected to tunnel proxy (HTTP)");
 				// This is recursive but bounded: we cannot even tunnel to a tunnel
 				let mut socket =
@@ -506,27 +524,24 @@ impl Connector {
 		&self,
 		skip_resolution: bool,
 		target: &Target,
-	) -> Result<SocketAddr, ProxyError> {
+	) -> Result<TargetResolution, ProxyError> {
 		let dest = match &target {
-			Target::Address(addr) => *addr,
+			Target::Address(addr) => TargetResolution::Resolved(*addr),
 			Target::Hostname(hostname, port) => {
 				if skip_resolution {
-					// For double HBONE, we don't need to resolve the hostname locally
-					// The gateway will resolve it. Use a placeholder dest (won't be used).
-					return Ok(SocketAddr::from(([0, 0, 0, 0], 0)));
+					return Ok(TargetResolution::Deferred);
 				}
 				let ip = self
 					.resolver
 					.resolve(hostname.clone())
 					.await
-					.map_err(|_| ProxyError::DnsResolution)?;
-				SocketAddr::from((ip, *port))
+					.map_err(|reason| ProxyError::DnsResolution {
+						host: hostname.clone(),
+						reason,
+					})?;
+				TargetResolution::Resolved(SocketAddr::from((ip, *port)))
 			},
-			Target::UnixSocket(_) => {
-				// Placeholder address for Unix sockets - the actual connection
-				// uses the path from the Target, not this address
-				SocketAddr::from(([0, 0, 0, 0], 0))
-			},
+			Target::UnixSocket(_) => TargetResolution::Deferred,
 		};
 		Ok(dest)
 	}
@@ -560,19 +575,34 @@ impl tower::Service<::http::Extensions> for Connector {
 pub struct Config {
 	pub resolver_cfg: ResolverConfig,
 	pub resolver_opts: ResolverOpts,
+	#[serde(with = "serde_dur_option")]
+	pub max_ttl: Option<Duration>,
 }
 
-/// Rejects loopback and link-local destinations, checked after DNS resolution.
-fn check_not_loopback(dest: SocketAddr) -> Result<(), ProxyError> {
+/// Rejects a resolved dynamic backend address, checked after DNS resolution. With the default
+/// CIDR list this is the pre-v1.8.1 rule: loopback, link-local, and an unspecified address with a
+/// non-zero port. The port condition cannot be written as a CIDR, so it is checked here.
+fn check_dynamic_backend_address(
+	dest: SocketAddr,
+	blocked_cidrs: &[IpNet],
+) -> Result<(), ProxyError> {
 	let ip = dest.ip().to_canonical();
-	let link_local = match ip {
-		std::net::IpAddr::V4(ip) => ip.is_link_local(),
-		std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
-	};
-	if ip.is_loopback() || link_local || (ip.is_unspecified() && dest.port() != 0) {
-		return Err(ProxyError::DynamicBackendLoopback);
+	if (ip.is_unspecified() && dest.port() != 0)
+		|| blocked_cidrs.iter().any(|cidr| cidr.contains(&ip))
+	{
+		return Err(ProxyError::DynamicBackendAddressDenied);
 	}
 	Ok(())
+}
+
+fn check_dynamic_backend_resolution(
+	resolution: TargetResolution,
+	blocked_cidrs: &[IpNet],
+) -> Result<(), ProxyError> {
+	match resolution {
+		TargetResolution::Resolved(address) => check_dynamic_backend_address(address, blocked_cidrs),
+		TargetResolution::Deferred => Ok(()),
+	}
 }
 
 impl Client {
@@ -596,7 +626,11 @@ impl Client {
 		backend_config: BackendConfig,
 		metrics: Option<Arc<crate::metrics::Metrics>>,
 	) -> Client {
-		let resolver = dns::CachedResolver::new(cfg.resolver_cfg.clone(), cfg.resolver_opts.clone());
+		let resolver = dns::CachedResolver::new(
+			cfg.resolver_cfg.clone(),
+			cfg.resolver_opts.clone(),
+			cfg.max_ttl,
+		);
 		let mut b = agent_pool::Client::<_, PoolKey>::builder(::hyper_util::rt::TokioExecutor::new());
 		b.pool_timer(hyper_util::rt::tokio::TokioTimer::new());
 		b.pool_idle_timeout(backend_config.pool_idle_timeout);
@@ -681,13 +715,17 @@ impl Client {
 			dynamic_backend,
 		} = call;
 
-		let dest = self
+		let resolution = self
 			.connector
 			.resolve_target(connection.transport.skip_dns_resolution(), &target)
 			.await?;
 		if dynamic_backend && !self.allow_dynamic_loopback {
-			check_not_loopback(dest)?;
+			check_dynamic_backend_resolution(
+				resolution,
+				&self.connector.backend_config.dynamic_backend_blocked_cidrs,
+			)?;
 		}
+		let dest = resolution.socket_addr();
 
 		let transport_name = connection.transport.name();
 		let target_name = target.to_string();
@@ -735,11 +773,19 @@ impl Client {
 		&self,
 		target: Target,
 		connection: ConnectionConfig,
+		dynamic_backend: bool,
 	) -> Result<Socket, ProxyError> {
-		let dest = self
+		let resolution = self
 			.connector
 			.resolve_target(connection.transport.skip_dns_resolution(), &target)
 			.await?;
+		if dynamic_backend && !self.allow_dynamic_loopback {
+			check_dynamic_backend_resolution(
+				resolution,
+				&self.connector.backend_config.dynamic_backend_blocked_cidrs,
+			)?;
+		}
+		let dest = resolution.socket_addr();
 		self
 			.connector
 			.clone()
@@ -754,7 +800,7 @@ impl Client {
 	) -> impl std::future::Future<Output = Result<http::Response, ProxyError>> + '_ {
 		let client = &self.client;
 		let connector = &self.connector;
-		let deny_loopback = call.dynamic_backend && !self.allow_dynamic_loopback;
+		let validate_dynamic_backend_address = call.dynamic_backend && !self.allow_dynamic_loopback;
 		let start = std::time::Instant::now();
 		let Call {
 			mut req,
@@ -764,20 +810,24 @@ impl Client {
 		} = call;
 		async move {
 			let mut upstream_call = crate::telemetry::upstream::PendingCall::from_request(&req, &target);
-			let dest = connector
+			let resolution = connector
 				.resolve_target(connection.transport.skip_dns_resolution(), &target)
 				.await
-				.and_then(|dest| {
-					if deny_loopback {
-						check_not_loopback(dest)?;
+				.and_then(|resolution| {
+					if validate_dynamic_backend_address {
+						check_dynamic_backend_resolution(
+							resolution,
+							&connector.backend_config.dynamic_backend_blocked_cidrs,
+						)?;
 					}
-					Ok(dest)
+					Ok(resolution)
 				})
 				.inspect_err(|error| {
 					if let Some(call) = upstream_call.as_mut() {
 						call.set_error(error.to_string());
 					}
 				})?;
+			let dest = resolution.socket_addr();
 			http::modify_req_uri(&mut req, |uri| {
 				let scheme = connection.transport.scheme();
 				// Strip the port from the hostname if its the default already
@@ -928,6 +978,7 @@ mod tests {
 
 	#[test]
 	fn dynamic_backend_guard_covers_ip_targets_from_request_hosts() {
+		let blocked_cidrs = crate::BackendConfig::default().dynamic_backend_blocked_cidrs;
 		for host in [
 			"127.0.0.1",
 			"169.254.169.254",
@@ -943,8 +994,8 @@ mod tests {
 			};
 			assert!(
 				matches!(
-					check_not_loopback(addr),
-					Err(ProxyError::DynamicBackendLoopback)
+					check_dynamic_backend_address(addr, &blocked_cidrs),
+					Err(ProxyError::DynamicBackendAddressDenied)
 				),
 				"{host} must be denied"
 			);
@@ -953,7 +1004,10 @@ mod tests {
 			let Target::Address(addr) = Target::from((host, 443)) else {
 				panic!("{host} should be an address");
 			};
-			assert!(check_not_loopback(addr).is_ok(), "{host} must be allowed");
+			assert!(
+				check_dynamic_backend_address(addr, &blocked_cidrs).is_ok(),
+				"{host} must be allowed"
+			);
 		}
 	}
 
@@ -998,6 +1052,7 @@ mod tests {
 			&Config {
 				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
 				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
 			},
 			None,
 			crate::BackendConfig::default(),
@@ -1015,6 +1070,7 @@ mod tests {
 					max_connection_duration: Some(max_age),
 					backend: None,
 				},
+				false,
 			)
 			.await
 			.expect("connect to loopback listener");
@@ -1023,6 +1079,77 @@ mod tests {
 			.expect("deadline should be set");
 		assert!(deadline >= before + max_age - max_age / 10);
 		assert!(deadline <= std::time::Instant::now() + max_age);
+	}
+
+	/// check_not_loopback as it was before upstream v1.8.1. The default filter must match it.
+	fn denied_before_v1_8_1(dest: SocketAddr) -> bool {
+		let ip = dest.ip().to_canonical();
+		let link_local = match ip {
+			std::net::IpAddr::V4(ip) => ip.is_link_local(),
+			std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
+		};
+		ip.is_loopback() || link_local || (ip.is_unspecified() && dest.port() != 0)
+	}
+
+	// Named for the CI regression filter, which selects dynamic_backend_guard_covers.
+	#[test]
+	fn dynamic_backend_guard_covers_the_pre_v1_8_1_address_set() {
+		let blocked_cidrs = crate::BackendConfig::default().dynamic_backend_blocked_cidrs;
+		for address in [
+			"0.0.0.0:80",
+			"127.0.0.1:80",
+			"127.255.255.254:80",
+			"169.254.0.1:80",
+			"169.254.169.254:80",
+			"[::]:80",
+			"[::1]:80",
+			"[fe80::1]:80",
+			"[febf:ffff::1]:80",
+			"[::ffff:0.0.0.0]:80",
+			"[::ffff:127.0.0.1]:80",
+			"[::ffff:169.254.169.254]:80",
+		] {
+			let dest: SocketAddr = address.parse().unwrap();
+			assert!(denied_before_v1_8_1(dest), "{address} was denied before v1.8.1");
+			assert!(
+				matches!(
+					check_dynamic_backend_address(dest, &blocked_cidrs),
+					Err(ProxyError::DynamicBackendAddressDenied)
+				),
+				"{address} should be denied"
+			);
+		}
+		// Upstream v1.8.1 also denied 0.0.0.0/8, unspecified addresses with port 0, and cloud
+		// metadata IPv6 addresses. The fork keeps allowing them, as before.
+		for address in [
+			"0.0.0.0:0",
+			"[::]:0",
+			"[::ffff:0.0.0.0]:0",
+			"0.1.2.3:80",
+			"126.255.255.255:80",
+			"128.0.0.1:80",
+			"169.253.255.255:80",
+			"169.255.0.1:80",
+			"10.0.0.1:80",
+			"192.168.1.1:80",
+			"1.1.1.1:80",
+			"[::2]:80",
+			"[fec0::1]:80",
+			"[fd00::1]:80",
+			"[fd20:ce::254]:80",
+			"[fd00:ec2::254]:80",
+			"[fd00:ec2::23]:80",
+			"[2001:db8::10]:80",
+			"[::ffff:10.0.0.1]:80",
+			"[::ffff:1.1.1.1]:80",
+		] {
+			let dest: SocketAddr = address.parse().unwrap();
+			assert!(!denied_before_v1_8_1(dest), "{address} was allowed before v1.8.1");
+			assert!(
+				check_dynamic_backend_address(dest, &blocked_cidrs).is_ok(),
+				"{address} should be allowed"
+			);
+		}
 	}
 
 	#[test]
@@ -1058,6 +1185,7 @@ mod tests {
 			&Config {
 				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
 				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
 			},
 			None,
 			crate::BackendConfig::default(),
@@ -1067,6 +1195,7 @@ mod tests {
 			.connect_raw(
 				Target::Address(addr),
 				Transport::Plain(ApplicationTransport::Plaintext).into(),
+				false,
 			)
 			.await
 			.expect("connect to loopback listener");

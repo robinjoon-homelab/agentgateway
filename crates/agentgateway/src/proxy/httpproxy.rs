@@ -32,15 +32,15 @@ use crate::http::substrate::{ActorIdentity, EgressRequestProtocol};
 use crate::http::transformation_cel::Transformation;
 use crate::http::x_headers::TRACEPARENT;
 use crate::http::{
-	Authority, HeaderName, HeaderValue, PolicyResponseExt, Request, Response, Scheme, StatusCode,
-	Uri, auth, filters, merge_in_headers, retry,
+	Authority, HeaderName, HeaderValue, Request, Response, Scheme, StatusCode, Uri, auth, filters,
+	merge_in_headers, retry,
 };
 use crate::llm::{
 	InputFormat, LLMInfo, LLMRequest, LLMResponse, RequestResult, RouteType, model_router,
 };
 use crate::proxy::tcpproxy::TCPProxy;
 use crate::proxy::{
-	ProxyError, ProxyResponse, ProxyResponseReason, WaypointService, dtrace, resolve_simple_backend,
+	ProxyError, ProxyResponseReason, WaypointService, dtrace, resolve_simple_backend,
 };
 use crate::store::{
 	BackendPolicies, FrontendPolices, GatewayPolicies, LLMRequestPolicies, LLMResponsePolicies,
@@ -97,7 +97,6 @@ fn classify_request_protocol(req: &Request, backend: &Backend) -> RequestProtoco
 		// continue through the ordinary HTTP path.
 		Backend::MCP(_, _)
 			if req.method() == ::http::Method::POST
-				&& req.uri().path() != "/sse"
 				&& !mcp::auth::is_well_known_endpoint(req.uri().path())
 				&& !req.uri().path().ends_with("client-registration")
 				&& !crate::http::is_grpc_request(req) =>
@@ -115,15 +114,18 @@ async fn set_protocol_cel_context(
 	protocol: RequestProtocol,
 	backend: &Backend,
 	ctx: &cel::ContextBuilder,
-) -> Result<(), ProxyResponse> {
+) -> Result<(), ProxyError> {
 	match (protocol, backend) {
 		(RequestProtocol::Mcp, Backend::MCP(_, backend)) if ctx.needs_mcp() => {
 			set_mcp_cel_context(req, backend).await;
 		},
 		(RequestProtocol::AI, _) if ctx.needs_llm_request_context() => {
-			model_router::set_llm_cel_context(req, ctx.needs_llm_request())
-				.await
-				.map_err(ProxyResponse::DirectResponse)?;
+			if let Err(resp) = model_router::set_llm_cel_context(req, ctx.needs_llm_request()).await {
+				return Err(ProxyError::direct_response_from(
+					ProxyResponseReason::InvalidRequest,
+					*resp,
+				));
+			}
 		},
 		_ => {},
 	}
@@ -226,19 +228,7 @@ pub fn apply_logging_policy_to_log(log: &mut RequestLog, lp: &frontend::LoggingP
 		if database.llm == Some(frontend::DatabaseLlmMode::Full) {
 			log.cel.ctx().register_log_llm_payload();
 		}
-		if !database.add.is_empty() {
-			log.cel.database_fields.add = Arc::new(
-				log
-					.cel
-					.database_fields
-					.add
-					.iter()
-					.filter(|(key, _)| !database.add.contains_key(key))
-					.chain(database.add.iter())
-					.map(|(key, value)| (key.clone(), value.clone()))
-					.collect(),
-			);
-		}
+		log.cel.database_fields.add = database.add.clone();
 	}
 }
 
@@ -248,7 +238,7 @@ async fn apply_request_policies(
 	l: &mut RequestLog,
 	req: &mut Request,
 	rp: &mut ResponsePolicies,
-) -> Result<Option<Arc<retry::Policy>>, ProxyResponse> {
+) -> Result<Option<Arc<retry::Policy>>, ProxyError> {
 	// TODO we only need allow policies to be timeout-aware because we odn't have
 	// a unified timeout guard that applies during policy evalutation
 	rp.timeout = pol.timeout.select("timeout", req).as_deref().cloned();
@@ -304,27 +294,37 @@ async fn apply_request_policies(
 		.apply_selected("substrate egress", c, l, req, rp.headers())
 		.await?;
 	if req.extensions().get::<ActorIdentity>().is_some() && egress.is_none() {
-		return Err(
-			ProxyError::SubstrateEgressDenied("missing substrate egress request policy".to_owned())
-				.into(),
-		);
+		return Err(ProxyError::SubstrateEgressDenied(
+			"missing substrate egress request policy".to_owned(),
+		));
 	}
 	pol
 		.substrate_ingress
 		.apply_without_response("substrate ingress", c, l, req, rp.headers())
 		.await?;
 
-	let mut route_retry = pol.retry.select("retry", req);
-	// Evaluate the retry precondition (if any) against the request before it is consumed.
-	if let Some(retry) = route_retry.as_ref()
-		&& let Some(pre) = retry.precondition.as_ref()
+	// Decompression runs after authentication and authorization so denied requests never pay for
+	// it; those earlier policies observe the encoded body. Every later body-aware policy sees the
+	// decoded body. Installing the decoder replaced the body content, dropping any inspection cached
+	// from the encoded bytes, so re-buffer for CEL here.
+	let compression = pol
+		.compression
+		.apply_selected("compression", c, l, req, rp.headers())
+		.await?;
+	if compression
+		.as_ref()
+		.is_some_and(|c| c.request.as_ref().is_some_and(|r| r.decompress.is_some()))
 	{
-		let exec = cel::Executor::new_request(req);
-		if !exec.eval_bool(pre.as_ref()) {
-			debug!("retry precondition not met, disabling retries");
-			route_retry = None;
-		}
+		l.cel.ctx().maybe_buffer_request_body(req).await;
 	}
+	// Capture Accept-Encoding before the request header modifier may strip it for the upstream.
+	rp.response_compressor =
+		compression.and_then(|c| Some(c.response.as_ref()?.compress.as_ref()?.for_request(req)));
+
+	let route_retry = pol
+		.retry
+		.select("retry", req)
+		.filter(|retry| retry.matches_request(req));
 	l.retry_backoff = route_retry.as_ref().and_then(|r| r.backoff);
 
 	rp.llm_request_policies.local_rate_limit = pol
@@ -350,8 +350,7 @@ async fn apply_request_policies(
 		x.mutate_request(req)
 			.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
 			.boxed()
-			.await?
-			.apply(rp.headers())?;
+			.await?;
 		dtrace::snapshot!(Request, "ext proc", &req);
 	}
 
@@ -421,7 +420,7 @@ async fn apply_backend_policies(
 	req: &mut Request,
 	log: &mut Option<&mut RequestLog>,
 	rp: &mut ResponsePolicies,
-) -> Result<(), ProxyResponse> {
+) -> Result<(), ProxyError> {
 	let BackendPolicies {
 		backend_tls: _,
 		backend_auth,
@@ -485,9 +484,9 @@ async fn apply_backend_policies(
 		dtrace::snapshot!(Request, "backend url rewrite", &req);
 	}
 	if let Some(rr) = request_redirect {
-		rr.apply(req)
-			.map_err(ProxyError::from)?
-			.apply(rp.headers())?;
+		return Err(ProxyError::direct_response(
+			rr.apply(req).map_err(ProxyError::from)?,
+		));
 	}
 
 	if let Some(a2a) = a2a {
@@ -530,7 +529,7 @@ async fn apply_gateway_policies(
 	l: &mut RequestLog,
 	req: &mut Request,
 	response_policies: &mut ResponsePolicies,
-) -> Result<(), ProxyResponse> {
+) -> Result<(), ProxyError> {
 	let c = &client;
 
 	// CORS must run before authentication so preflight requests can short-circuit
@@ -590,8 +589,7 @@ async fn apply_gateway_policies(
 		x.mutate_request(req)
 			.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
 			.boxed()
-			.await?
-			.apply(response_policies.headers())?;
+			.await?;
 		dtrace::snapshot!(Request, "gateway ext proc", &req);
 	}
 	response_policies.gateway_ext_proc = ext_proc;
@@ -618,7 +616,7 @@ async fn apply_llm_request_policies(
 	req: &mut Request,
 	llm_req: &LLMRequest,
 	response_headers: &mut HeaderMap,
-) -> Result<store::LLMResponsePolicies, ProxyResponse> {
+) -> Result<store::LLMResponsePolicies, ProxyError> {
 	// Token limits are settled here, where the parsed request gives the token count.
 	let mut local_rate_limit = Vec::new();
 	let mut local_status: Option<http::localratelimit::RateLimitStatus> = None;
@@ -642,7 +640,7 @@ async fn apply_llm_request_policies(
 			for charged in &local_rate_limit {
 				charged.refund();
 			}
-			return Err(e.into());
+			return Err(e);
 		}
 	}
 	if let Some(status) = local_status {
@@ -663,7 +661,7 @@ async fn apply_llm_request_policies(
 	} else {
 		(http::PolicyResponse::default(), None)
 	};
-	rl_resp.apply(response_headers)?;
+	rl_resp.apply(response_headers);
 	let prompt_guard = policies
 		.llm
 		.as_deref()
@@ -677,6 +675,11 @@ async fn apply_llm_request_policies(
 	})
 }
 
+/// Marks a request received on a listener that terminated HTTPS. Outer TLS (CONNECT, HBONE) carried
+/// onto an inner plaintext connection does not count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HttpsListener;
+
 #[derive(Clone)]
 pub struct HTTPProxy {
 	pub(super) bind_name: BindKey,
@@ -685,49 +688,56 @@ pub struct HTTPProxy {
 	pub(super) target_address: SocketAddr,
 }
 
-/// SnapshottedProxyResponse is just a marker to avoid accidentally returning a response that is not snapshotted.
+/// SnapshottedProxyError is just a marker to avoid accidentally returning a response that is not snapshotted.
 #[derive(Debug)]
-pub struct SnapshottedProxyResponse(ProxyResponse);
+pub struct SnapshottedProxyError(ProxyError);
 
 trait ResultWithSnapshot<T, E>
 where
-	E: Into<ProxyResponse>,
+	E: Into<ProxyError>,
 {
 	#[allow(clippy::result_large_err)]
 	fn snapshot_on_err(
 		self,
 		log: &mut RequestLog,
 		req: &mut Request,
-	) -> Result<T, SnapshottedProxyResponse>;
-	fn explicitly_skip_snapshot(self) -> Result<T, SnapshottedProxyResponse>;
+	) -> Result<T, SnapshottedProxyError>;
+	fn explicitly_skip_snapshot(self) -> Result<T, SnapshottedProxyError>;
 }
 
 impl<T, E> ResultWithSnapshot<T, E> for Result<T, E>
 where
-	E: Into<ProxyResponse>,
+	E: Into<ProxyError>,
 {
 	#[allow(clippy::result_large_err)]
 	fn snapshot_on_err(
 		self,
 		log: &mut RequestLog,
 		req: &mut Request,
-	) -> Result<T, SnapshottedProxyResponse> {
+	) -> Result<T, SnapshottedProxyError> {
 		self.map_err(|e| {
 			log.request_snapshot = log
 				.cel
 				.cel_context
 				.maybe_snapshot_request(req, true)
 				.map(Arc::new);
-			SnapshottedProxyResponse(e.into())
+			SnapshottedProxyError(e.into())
 		})
 	}
 	#[allow(clippy::result_large_err)]
-	fn explicitly_skip_snapshot(self) -> Result<T, SnapshottedProxyResponse> {
-		self.map_err(|e| SnapshottedProxyResponse(e.into()))
+	fn explicitly_skip_snapshot(self) -> Result<T, SnapshottedProxyError> {
+		self.map_err(|e| SnapshottedProxyError(e.into()))
 	}
 }
 
 impl HTTPProxy {
+	fn is_https(&self) -> bool {
+		self
+			.selected_listener
+			.as_ref()
+			.is_some_and(|l| l.protocol.is_https())
+	}
+
 	pub async fn proxy(&self, connection: Arc<Extension>, mut req: Request) -> Response {
 		let start = agent_core::Timestamp::now();
 
@@ -738,18 +748,16 @@ impl HTTPProxy {
 			.expect("tcp connection must be set")
 			.clone();
 		connection.copy::<TLSConnectionInfo>(req.extensions_mut());
+		let is_https = self.is_https();
+		if is_https {
+			req.extensions_mut().insert(HttpsListener);
+		}
 		if connection
 			.copy::<ActorIdentity>(req.extensions_mut())
 			.is_some()
 		{
 			// Outer CONNECT TLS authenticates the actor but does not make inner HTTP HTTPS.
-			let protocol = if matches!(
-				self
-					.selected_listener
-					.as_ref()
-					.map(|listener| &listener.protocol),
-				Some(ListenerProtocol::HTTPS(_))
-			) {
+			let protocol = if is_https {
 				EgressRequestProtocol::Https
 			} else {
 				EgressRequestProtocol::Http
@@ -811,6 +819,10 @@ impl HTTPProxy {
 		// Pass the log into the body so it finishes once the stream is entirely complete.
 		// We will also record trailer info there.
 		log.with(|l| set_final_response_fields(l, &reason, &mut resp));
+		// Compress after the log snapshot so logs see the plaintext body.
+		if let Some(compressor) = response_policies.response_compressor.take() {
+			compressor.apply(&mut resp);
+		}
 
 		if let Some(connect) = resp.extensions_mut().remove::<ConnectTunnel>() {
 			handle_connect_tunnel(connect, resp, log)
@@ -827,13 +839,11 @@ impl HTTPProxy {
 		}
 	}
 
-	#[allow(clippy::result_large_err)]
-	async fn proxy_internal(
+	fn prepare_request(
 		&self,
-		mut req: Request,
+		req: &mut Request,
 		log: &mut RequestLog,
-		response_policies: &mut ResponsePolicies,
-	) -> Result<Response, SnapshottedProxyResponse> {
+	) -> Result<BindSnapshot, ProxyError> {
 		log.tls_info = req.extensions().get::<TLSConnectionInfo>().cloned();
 		log.backend_protocol = Some(cel::BackendProtocol::http);
 		if let Some(actor) = req.extensions().get::<ActorIdentity>() {
@@ -841,24 +851,39 @@ impl HTTPProxy {
 			log.ate_actor_uid = actor.actor_uid.clone();
 			log.ate_atespace = Some(actor.atespace.clone());
 		}
-		let selected_listener = self.selected_listener.clone();
-		let inputs = self.inputs.clone();
-		let bind_name = self.bind_name.clone();
+		let bind_name = &self.bind_name;
 		debug!(bind=%bind_name, "route for bind");
 
-		let Some(bind) = inputs.stores.read_binds().bind(&bind_name) else {
-			return Err(ProxyResponse::Error(ProxyError::BindNotFound)).snapshot_on_err(log, &mut req);
-		};
+		let bind = self
+			.inputs
+			.stores
+			.read_binds()
+			.bind(bind_name)
+			.ok_or(ProxyError::BindNotFound)?;
 		log.bind_name = Some(bind_name.clone());
-		cel::ProxyContext::mutate(&mut req, |ctx| {
+		cel::ProxyContext::mutate(req, |ctx| {
 			ctx.bind = Some(bind_name.clone());
 		});
 
-		crate::http::mark_sensitive_headers(&mut req, &self.inputs.cfg.sensitive_headers);
-		normalize_uri(log.tls_info.as_ref(), &mut req)
-			.map_err(ProxyError::Processing)
+		crate::http::mark_sensitive_headers(req, &self.inputs.cfg.sensitive_headers);
+		normalize_uri(self.is_https(), req)?;
+		set_destination_hostname(req);
+		Ok(bind)
+	}
+
+	#[allow(clippy::result_large_err)]
+	async fn proxy_internal(
+		&self,
+		mut req: Request,
+		log: &mut RequestLog,
+		response_policies: &mut ResponsePolicies,
+	) -> Result<Response, SnapshottedProxyError> {
+		let bind = self
+			.prepare_request(&mut req, log)
 			.snapshot_on_err(log, &mut req)?;
-		set_destination_hostname(&mut req);
+		let selected_listener = self.selected_listener.clone();
+		let inputs = self.inputs.clone();
+		let bind_name = self.bind_name.clone();
 		let connect_upgrade = if req.method() == ::http::Method::CONNECT {
 			req.extensions_mut().remove::<OnUpgrade>()
 		} else {
@@ -920,7 +945,8 @@ impl HTTPProxy {
 
 				self
 					.handle_frontend_policies(&frontend_policies, log, &mut req)
-					.await;
+					.await
+					.snapshot_on_err(log, &mut req)?;
 				if let Some(result) = substrate_upgrade {
 					result.snapshot_on_err(log, &mut req)?;
 				}
@@ -932,8 +958,7 @@ impl HTTPProxy {
 						.unwrap_or(frontend::ConnectMode::Deny);
 					match mode {
 						frontend::ConnectMode::Deny | frontend::ConnectMode::Tunnel => {
-							return Err(ProxyResponse::Error(ProxyError::MethodNotAllowed))
-								.snapshot_on_err(log, &mut req);
+							return Err(ProxyError::MethodNotAllowed).snapshot_on_err(log, &mut req);
 						},
 						frontend::ConnectMode::Route => {},
 					}
@@ -947,8 +972,9 @@ impl HTTPProxy {
 					.frontend_policies(self.inputs.cfg.gateway_port_ref(bind.address.port()));
 				self
 					.handle_frontend_policies(&frontend_policies, log, &mut req)
-					.await;
-				return Err(ProxyResponse::Error(e)).snapshot_on_err(log, &mut req);
+					.await
+					.snapshot_on_err(log, &mut req)?;
+				return Err(e).snapshot_on_err(log, &mut req);
 			},
 		};
 
@@ -964,8 +990,7 @@ impl HTTPProxy {
 			)
 		};
 		if let Some(e) = listener_error {
-			return Err(ProxyResponse::Error(ProxyError::InvalidListener(e)))
-				.snapshot_on_err(log, &mut req);
+			return Err(ProxyError::InvalidListener(e)).snapshot_on_err(log, &mut req);
 		}
 		gateway_policies.register_cel_expressions(log.cel.ctx());
 		// This is unfortunate but we record the request twice possibly; we want to record it as early as possible
@@ -1131,8 +1156,7 @@ impl HTTPProxy {
 				.ok_or_else(|| ProxyError::ProcessingString("CONNECT missing upgrade".to_string()))
 				.snapshot_on_err(log, &mut req)?;
 			if matches!(&selected_backend.backend.backend, Backend::LLMRouter(_, _)) {
-				return Err(ProxyResponse::Error(ProxyError::InvalidBackendType))
-					.snapshot_on_err(log, &mut req);
+				return Err(ProxyError::InvalidBackendType).snapshot_on_err(log, &mut req);
 			}
 			return self
 				.connect_tunnel(
@@ -1229,7 +1253,7 @@ impl HTTPProxy {
 				};
 			},
 		};
-		let mut last_res: Option<Result<Response, SnapshottedProxyResponse>> = None;
+		let mut last_res: Option<Result<Response, SnapshottedProxyError>> = None;
 		for n in 0..=max_retries {
 			let last = n == max_retries;
 			let this = next.take().expect("next should be set");
@@ -1333,7 +1357,7 @@ impl HTTPProxy {
 		backend_policies: Arc<BackendPolicies>,
 		response_policies: &'a mut ResponsePolicies,
 		req: &'a mut Request,
-	) -> futures_util::future::BoxFuture<'a, Result<Response, ProxyResponse>> {
+	) -> futures_util::future::BoxFuture<'a, Result<Response, ProxyError>> {
 		self
 			.connect_tunnel_inner(
 				log,
@@ -1355,7 +1379,7 @@ impl HTTPProxy {
 		backend_policies: Arc<BackendPolicies>,
 		response_policies: &mut ResponsePolicies,
 		req: &mut Request,
-	) -> Result<Response, ProxyResponse> {
+	) -> Result<Response, ProxyError> {
 		let backend_call = build_connect_backend_call(
 			self.inputs.as_ref(),
 			&selected_backend.backend.backend,
@@ -1411,6 +1435,7 @@ impl HTTPProxy {
 					max_connection_duration: None,
 					backend: Some(selected_backend.backend.backend.name()),
 				},
+				matches!(&selected_backend.backend.backend, Backend::Dynamic(_, _)),
 			)
 			.await?;
 		let mut resp = ::http::Response::builder()
@@ -1429,7 +1454,12 @@ impl HTTPProxy {
 		frontend_policies: &FrontendPolices,
 		log: &mut RequestLog,
 		req: &mut Request,
-	) {
+	) -> Result<(), ProxyError> {
+		// Deferred so rejected requests still get logging and tracing set up below.
+		let normalized = frontend_policies.http.as_ref().map_or(Ok(()), |p| {
+			http::normalize_path_for_proxy(req, &p.normalize)
+		});
+
 		frontend_policies.register_cel_expressions(log.cel.ctx());
 
 		if let Some(lp) = &frontend_policies.access_log {
@@ -1517,6 +1547,7 @@ impl HTTPProxy {
 			log.outgoing_span = Some(ns);
 		}
 		log.insert_span_writer(req.extensions_mut());
+		normalized
 	}
 
 	fn detect_misdirected(
@@ -1590,7 +1621,7 @@ impl HTTPProxy {
 		response_policies: &mut ResponsePolicies,
 		mut req: Request,
 		substrate_state: &mut Option<http::substrate::SubstrateRequestState>,
-	) -> Result<Response, ProxyResponse> {
+	) -> Result<Response, ProxyError> {
 		if let Some(backend_timeout) = response_policies
 			.timeout
 			.as_ref()
@@ -1643,7 +1674,10 @@ impl HTTPProxy {
 		// the response and dropped the body channel.  Return it regardless of whether the
 		// upstream call succeeded (with empty body) or failed (body parse error).
 		if let Some(resp) = response_policies.take_ext_proc_body_immediate_response() {
-			return Err(ProxyResponse::DirectResponse(Box::new(resp)));
+			return Err(ProxyError::direct_response_from(
+				ProxyResponseReason::ExtProc,
+				resp,
+			));
 		}
 
 		// Run the actual call
@@ -1651,12 +1685,12 @@ impl HTTPProxy {
 			Ok(Ok(resp)) => resp,
 			Ok(Err(e)) => return Err(e),
 			Err(_) => {
-				return Err(ProxyResponse::Error(ProxyError::RequestTimeout));
+				return Err(ProxyError::RequestTimeout);
 			},
 		};
 		if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
 			let Some(upgrade) = req_upgrade.take() else {
-				return Err(ProxyResponse::Error(ProxyError::UpgradeFailed(None, None)));
+				return Err(ProxyError::UpgradeFailed(None, None));
 			};
 			resp.extensions_mut().insert(upgrade);
 			// Store prompt guard + policy client for the WebSocket upgrade path.
@@ -1666,9 +1700,12 @@ impl HTTPProxy {
 				.and_then(|p| p.prompt_guard.clone())
 				.filter(|g| g.streaming.is_enabled())
 			{
+				let policy_client = self
+					.policy_client()
+					.with_parent_extensions(resp.extensions());
 				resp.extensions_mut().insert(RealtimeGuardContext {
 					prompt_guard,
-					policy_client: self.policy_client(),
+					policy_client,
 					req_headers: upgrade_req_headers,
 					request_snapshot: log.request_snapshot.clone(),
 				});
@@ -1712,6 +1749,7 @@ async fn handle_upgrade(
 		upgrade_type,
 		upgrade,
 	} = req_upgrade_type;
+	let buffer_limit = http::response_buffer_limit(&resp);
 	let resp_upgrade_type = get_upgrade_type(resp.headers());
 	// Case insensitive: https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.1
 	if !resp_upgrade_type
@@ -1749,6 +1787,7 @@ async fn handle_upgrade(
 				parse::websocket::guarded_realtime_proxy(
 					TokioIo::new(req),
 					server,
+					buffer_limit,
 					guard_context.prompt_guard,
 					guard_context.policy_client,
 					llm,
@@ -1759,7 +1798,7 @@ async fn handle_upgrade(
 				.await;
 				return;
 			}
-			let mut server = parse::websocket::parser(server, llm).await;
+			let mut server = parse::websocket::parser(server, llm, buffer_limit).await;
 			let _ = agent_core::copy::copy_bidirectional(
 				&mut TokioIo::new(req),
 				&mut server,
@@ -2279,13 +2318,12 @@ async fn apply_inference_routing(
 	policy_client: PolicyClient,
 	req: &mut Request,
 	log: &mut Option<&mut RequestLog>,
-	response_policies: &mut ResponsePolicies,
 ) -> Result<
 	(
 		Option<Box<http::ext_proc::InferencePoolRouter>>,
 		ServiceCallOverride,
 	),
-	ProxyResponse,
+	ProxyError,
 > {
 	let mut maybe_inference = policies.build_inference(policy_client);
 	let inference_result = if let Some(maybe_inference) = maybe_inference.as_mut() {
@@ -2293,9 +2331,6 @@ async fn apply_inference_routing(
 	} else {
 		Default::default()
 	};
-	inference_result
-		.policy_response
-		.apply(response_policies.headers())?;
 	log.add(|l| l.inference_pool = inference_result.destination.clone());
 
 	let destination_passthrough = inference_result.destination.is_some()
@@ -2336,17 +2371,16 @@ async fn build_simple_backend_call(
 	policies: Arc<BackendPolicies>,
 	req: &mut Request,
 	log: &mut Option<&mut RequestLog>,
-	response_policies: &mut ResponsePolicies,
 	hbone_source: Option<HboneSourceRole>,
 ) -> Result<
 	(
 		BackendCall,
 		Option<Box<http::ext_proc::InferencePoolRouter>>,
 	),
-	ProxyResponse,
+	ProxyError,
 > {
 	let (maybe_inference, service_override) =
-		apply_inference_routing(&policies, policy_client, req, log, response_policies).await?;
+		apply_inference_routing(&policies, policy_client, req, log).await?;
 	let backend_call = match backend {
 		SimpleBackend::Service(svc, port) => {
 			// If user explicitly set auto hostname, we support it for Service.
@@ -2407,7 +2441,7 @@ async fn build_simple_backend_call(
 			)
 		},
 		SimpleBackend::Invalid => {
-			return Err(ProxyError::BackendDoesNotExist.into());
+			return Err(ProxyError::BackendDoesNotExist);
 		},
 	};
 	Ok((backend_call, maybe_inference))
@@ -2560,7 +2594,7 @@ async fn make_backend_call(
 	mut log: Option<&mut RequestLog>,
 	response_policies: &mut ResponsePolicies,
 	substrate_state: &mut Option<http::substrate::SubstrateRequestState>,
-) -> Result<Response, ProxyResponse> {
+) -> Result<Response, ProxyError> {
 	let callout = req.extensions_mut().remove::<Callout>().is_some();
 	let resolved_backend;
 	let mut model_route_type = None;
@@ -2576,9 +2610,14 @@ async fn make_backend_call(
 			log.add(|log| log.original_model = Some(original_model.0.clone()));
 		}
 		let resolved = match resolved {
-			model_router::ResolveResult::DirectResponse(resp) => {
-				return Err(ProxyResponse::DirectResponse(Box::new(resp)));
+			model_router::ResolveResult::ModelDiscovery(resp) => {
+				log.add(|log| log.model_discovery = true);
+				return Err(ProxyError::direct_response(resp));
 			},
+			model_router::ResolveResult::Rejected(reason, resp) => {
+				return Err(ProxyError::direct_response_from(reason, resp));
+			},
+			model_router::ResolveResult::Error(e) => return Err(ProxyError::ModelRouter(e)),
 			model_router::ResolveResult::Backend(resolved) => resolved,
 		};
 		model_route_type = Some(resolved.route_type);
@@ -2663,10 +2702,24 @@ async fn make_backend_call(
 				.session_affinity
 				.as_ref()
 				.and_then(|policy| policy.affinity_key(&req));
-			let (provider, handle) = ai
-				.select_provider(affinity_key)
-				.ok_or(ProxyError::NoHealthyEndpoints)?;
-			log.add(move |l| l.request_handle = Some(handle));
+			// A provider backed by a Service is scaled by the mean health of the Service's endpoints,
+			// and is unavailable when all of them are evicted.
+			let (provider, handle) = {
+				let discovery = inputs.stores.read_discovery();
+				ai.select_provider(affinity_key, |p| match &p.provider_backend {
+					Some(SimpleBackendReference::Service { name, .. }) => discovery
+						.services
+						.get_by_namespaced_host(name)
+						.and_then(|svc| svc.endpoints.mean_health()),
+					_ => Some(1.0),
+				})
+			}
+			.ok_or(ProxyError::NoHealthyEndpoints)?;
+			if provider.provider_backend.is_some() {
+				log.add(move |l| l.delegated_provider_request_handle = Some(handle));
+			} else {
+				log.add(move |l| l.request_handle = Some(handle));
+			}
 			let sub_backend_name = BackendTargetRef::Backend {
 				name: n.name.as_ref(),
 				namespace: n.namespace.as_ref(),
@@ -2684,6 +2737,13 @@ async fn make_backend_call(
 				..Default::default()
 			};
 			if let Some(provider_backend) = &provider.provider_backend {
+				let provider_policies = provider_defaults
+					.merge(policies.as_ref().clone())
+					.merge(sub_backend_policies);
+				log.add(|l| {
+					l.delegated_provider_health_policy = provider_policies.health.clone();
+					provider_policies.register_cel_expressions(l.cel.ctx());
+				});
 				let provider_backend =
 					super::resolve_simple_backend_with_policies(provider_backend, inputs.as_ref())?;
 				// Use backend_policies (not sub_backend_policies) so policies indexed without a
@@ -2694,10 +2754,7 @@ async fn make_backend_call(
 					&[&provider_backend.inline_policies],
 					None,
 				);
-				let effective_policies = provider_defaults
-					.merge(policies.as_ref().clone())
-					.merge(sub_backend_policies)
-					.merge(provider_backend_policies);
+				let effective_policies = provider_policies.merge(provider_backend_policies);
 
 				build_simple_backend_call(
 					&inputs,
@@ -2706,7 +2763,6 @@ async fn make_backend_call(
 					effective_policies.into(),
 					&mut req,
 					&mut log,
-					response_policies,
 					hbone_source,
 				)
 				.await?
@@ -2760,7 +2816,6 @@ async fn make_backend_call(
 					policy_client.clone(),
 					&mut req,
 					&mut log,
-					response_policies,
 				)
 				.await?;
 				(
@@ -2778,7 +2833,6 @@ async fn make_backend_call(
 				policies,
 				&mut req,
 				&mut log,
-				response_policies,
 				hbone_source,
 			)
 			.await?
@@ -2792,7 +2846,6 @@ async fn make_backend_call(
 				policies,
 				&mut req,
 				&mut log,
-				response_policies,
 				hbone_source,
 			)
 			.await?
@@ -2806,18 +2859,14 @@ async fn make_backend_call(
 				policies,
 				&mut req,
 				&mut log,
-				response_policies,
 				hbone_source,
 			)
 			.await?
 		},
 		Backend::Dynamic(_, _) if policies.inference_routing.is_some() => {
-			return Err(
-				ProxyError::ProcessingString(
-					"inferenceRouting is not supported with dynamic backends".to_string(),
-				)
-				.into(),
-			);
+			return Err(ProxyError::ProcessingString(
+				"inferenceRouting is not supported with dynamic backends".to_string(),
+			));
 		},
 		Backend::Dynamic(_, expr) => {
 			let executor = crate::cel::Executor::new_request(&req);
@@ -2849,9 +2898,9 @@ async fn make_backend_call(
 			set_backend_cel_context(&mut req, log.as_ref(), None);
 			let name = name.clone();
 			let Some(log) = log else {
-				return Err(
-					ProxyError::ProcessingString("invalid: log required for MCP".to_string()).into(),
-				);
+				return Err(ProxyError::ProcessingString(
+					"invalid: log required for MCP".to_string(),
+				));
 			};
 			let response = Box::pin(
 				inputs
@@ -2867,7 +2916,7 @@ async fn make_backend_call(
 			));
 		},
 		Backend::LLMRouter(_, _) => unreachable!("LLMRouter is resolved before backend calls"),
-		Backend::Invalid => return Err(ProxyResponse::from(ProxyError::BackendDoesNotExist)),
+		Backend::Invalid => return Err(ProxyError::BackendDoesNotExist),
 	};
 	log.add(|l| l.health_policy = backend_call.backend_policies.health.clone());
 	if let Some(log) = log.as_mut() {
@@ -2947,14 +2996,23 @@ async fn make_backend_call(
 			if matches!(route_type, RouteType::Detect | RouteType::Passthrough)
 				&& let Some(provider_model) = llm.provider.override_model()
 			{
-				model_router::rewrite_uri_model(&mut req, provider_model.as_str())
-					.map_err(ProxyResponse::DirectResponse)?;
-				Box::pin(model_router::rewrite_multipart_request_model(
+				if let Err(resp) = model_router::rewrite_uri_model(&mut req, provider_model.as_str()) {
+					return Err(ProxyError::direct_response_from(
+						ProxyResponseReason::InvalidRequest,
+						*resp,
+					));
+				}
+				if let Err(resp) = Box::pin(model_router::rewrite_multipart_request_model(
 					&mut req,
 					provider_model.as_str(),
 				))
 				.await
-				.map_err(ProxyResponse::DirectResponse)?;
+				{
+					return Err(ProxyError::direct_response_from(
+						ProxyResponseReason::InvalidRequest,
+						*resp,
+					));
+				}
 			}
 			trace!("llm: route {} to {route_type:?}", req.uri().path());
 			let llm_provider = llm.provider.provider().to_string();
@@ -2996,21 +3054,21 @@ async fn make_backend_call(
 							llm_request,
 							upstream_route_type,
 						} => (request, llm_request, upstream_route_type),
-						RequestResult::Rejected(dr) => return Err(ProxyResponse::DirectResponse(Box::new(dr))),
+						RequestResult::DirectResponse(dr) => return Err(ProxyError::direct_response(dr)),
+						RequestResult::Rejected(dr) => {
+							return Err(ProxyError::direct_response_from(
+								ProxyResponseReason::InvalidRequest,
+								dr,
+							));
+						},
 						RequestResult::GuardrailRejected {
 							response,
 							guardrail,
 						} => {
-							let response = http::SendDirectResponse::new(response)
-								.await
-								.map_err(ProxyError::Body)?;
-							return Err(
-								ProxyError::GuardrailRejected {
-									guardrail,
-									response: Box::new(response),
-								}
-								.into(),
-							);
+							return Err(ProxyError::GuardrailRejected {
+								guardrail,
+								response: Box::new(http::SyncResponse::new(response)),
+							});
 						},
 					};
 					dtrace::trace(|trace| {
@@ -3101,13 +3159,9 @@ async fn make_backend_call(
 								input_format: InputFormat::Realtime,
 								cache_convention: llm::CacheTokenConvention::pending(),
 								request_model,
-								original_model: None,
 								streaming: true,
 								provider: llm.provider.provider(),
-								input_tokens: None,
-								params: Default::default(),
-								prompt: Default::default(),
-								provider_state: None,
+								..Default::default()
 							})
 						});
 					}
@@ -3155,6 +3209,11 @@ async fn make_backend_call(
 	}
 	if let Backend::Internal(_, internal) = backend {
 		apply_internal_path(&mut req, internal).map_err(ProxyError::Processing)?;
+		if let InternalBackend::Ui { base_path } = internal {
+			req
+				.extensions_mut()
+				.insert(crate::ui::UiBasePath(base_path.clone()));
+		}
 		let admin = inputs.admin.clone().ok_or_else(|| {
 			ProxyError::ProcessingString("internal backend requires admin service".to_string())
 		})?;
@@ -3338,9 +3397,8 @@ async fn make_backend_call(
 	} else {
 		resp
 	};
-	// TODO: we currently do not support ImmediateResponse from inference router
 	if let Some(maybe_inference) = maybe_inference.as_mut() {
-		let _ = Box::pin(
+		Box::pin(
 			maybe_inference
 				.mutate_response(&mut resp)
 				.assert_size::<{ INFERENCE_RESPONSE_FUTURE_SIZE }>(),
@@ -3360,18 +3418,15 @@ async fn make_backend_call(
 async fn handle_substrate_backend_selection(
 	req: &mut Request,
 	backend: &Backend,
-) -> Result<(), ProxyResponse> {
+) -> Result<(), ProxyError> {
 	if let Some(state) = req
 		.extensions_mut()
 		.get_mut::<http::substrate::SubstrateRequestState>()
 	{
 		if !matches!(backend, Backend::Dynamic(_, _)) {
-			return Err(
-				ProxyError::ProcessingString(
-					"substrateIngress requires a dynamic route backend".to_owned(),
-				)
-				.into(),
-			);
+			return Err(ProxyError::ProcessingString(
+				"substrateIngress requires a dynamic route backend".to_owned(),
+			));
 		}
 		let resolved_target = Box::pin(state.resolve_target()).await?;
 		req
@@ -3381,10 +3436,9 @@ async fn handle_substrate_backend_selection(
 	} else if req.extensions().get::<DynamicBackendOverride>().is_some()
 		&& !matches!(backend, Backend::Dynamic(_, _))
 	{
-		Err(
-			ProxyError::ProcessingString("substrateIngress requires a dynamic route backend".to_owned())
-				.into(),
-		)
+		Err(ProxyError::ProcessingString(
+			"substrateIngress requires a dynamic route backend".to_owned(),
+		))
 	} else {
 		Ok(())
 	}
@@ -3835,7 +3889,7 @@ fn resolved_workload_target_hostname<'a>(
 // Resolve both the initial request and any response-policy replacement without consuming
 // response extensions. Final response fields must be captured once, after all policies run.
 pub(crate) fn resolve_response(
-	result: Result<Response, ProxyResponse>,
+	result: Result<Response, ProxyError>,
 	log: &mut RequestLog,
 	is_grpc_request: bool,
 ) -> (Response, ProxyResponseReason) {
@@ -3844,7 +3898,7 @@ pub(crate) fn resolve_response(
 		Err(failure) => failure.as_reason(),
 	};
 	let error = match &result {
-		Err(ProxyResponse::Error(error)) => Some(cel::ErrorContext {
+		Err(error) if !matches!(error, ProxyError::DirectResponse { .. }) => Some(cel::ErrorContext {
 			reason: reason.to_string(),
 			message: match log.error.as_ref() {
 				Some(original) => {
@@ -3860,10 +3914,7 @@ pub(crate) fn resolve_response(
 	};
 	log.reason = Some(reason);
 	log.error = error.as_ref().map(|error| error.message.clone());
-	let mut response = result.unwrap_or_else(|failure| match failure {
-		ProxyResponse::Error(error) => error.into_response_with_grpc(is_grpc_request),
-		ProxyResponse::DirectResponse(response) => *response,
-	});
+	let mut response = result.unwrap_or_else(|error| error.into_response_with_grpc(is_grpc_request));
 	if let Some(error) = error {
 		if let Some(context) = response.extensions_mut().get_mut::<cel::ProxyContext>() {
 			context.error = Some(error);
@@ -3891,7 +3942,7 @@ pub(crate) fn set_final_response_fields(
 
 fn finalize_attempt_for_retry(
 	log: &mut RequestLog,
-	res: &mut Result<Response, SnapshottedProxyResponse>,
+	res: &mut Result<Response, SnapshottedProxyError>,
 ) {
 	let (status, retry_after, response_snapshot) = match res {
 		Ok(resp) => (
@@ -3899,7 +3950,7 @@ fn finalize_attempt_for_retry(
 			http::outlierdetection::retry_after(resp.status(), resp.headers()),
 			log.cel.cel_context.maybe_snapshot_response(resp),
 		),
-		Err(SnapshottedProxyResponse(_)) => (None, None, None),
+		Err(SnapshottedProxyError(_)) => (None, None, None),
 	};
 	let end_time = agent_core::Timestamp::now();
 	// This is an intermediate retry snapshot, so a best-effort clone is fine here.
@@ -3922,35 +3973,21 @@ fn finalize_attempt_for_retry(
 }
 
 fn should_retry(
-	res: &Result<Response, SnapshottedProxyResponse>,
+	res: &Result<Response, SnapshottedProxyError>,
 	pol: &retry::Policy,
 	req_snapshot: Option<&cel::RequestSnapshot>,
 ) -> bool {
 	match res {
-		Ok(resp) => {
-			if pol.codes.contains(&resp.status()) {
-				return true;
-			}
-			// A condition can match responses that status codes alone cannot, e.g. APIs that
-			// return a 200 but signal failure via a header.
-			if let Some(cond) = pol.condition.as_ref() {
-				let exec = cel::Executor::new_response(req_snapshot, resp);
-				return exec.eval_bool(cond.as_ref());
-			}
-			false
-		},
-		Err(SnapshottedProxyResponse(ProxyResponse::Error(e))) => e.is_retryable(),
-		Err(SnapshottedProxyResponse(ProxyResponse::DirectResponse(_))) => false,
+		Ok(resp) => pol.matches_response(req_snapshot, resp),
+		Err(SnapshottedProxyError(e)) => e.is_retryable(),
 	}
 }
 
-fn is_stale_assignment(res: &Result<Response, SnapshottedProxyResponse>) -> bool {
+fn is_stale_assignment(res: &Result<Response, SnapshottedProxyError>) -> bool {
 	match res {
 		Ok(response) => http::substrate::is_stale_assignment(response),
-		Err(SnapshottedProxyResponse(ProxyResponse::Error(ProxyError::StaleAssignment))) => true,
-		Err(SnapshottedProxyResponse(ProxyResponse::Error(_) | ProxyResponse::DirectResponse(_))) => {
-			false
-		},
+		Err(SnapshottedProxyError(ProxyError::StaleAssignment)) => true,
+		Err(SnapshottedProxyError(_)) => false,
 	}
 }
 
@@ -4095,16 +4132,12 @@ mod tests {
 
 	fn llm_request() -> llm::LLMRequest {
 		llm::LLMRequest {
-			input_tokens: None,
 			input_format: llm::InputFormat::Completions,
 			cache_convention: llm::CacheTokenConvention::pending(),
 			request_model: "test-model".into(),
-			original_model: None,
 			provider: "test-provider".into(),
 			streaming: true,
-			params: Default::default(),
-			prompt: None,
-			provider_state: None,
+			..Default::default()
 		}
 	}
 
@@ -4176,8 +4209,8 @@ mod tests {
 
 	#[test]
 	fn stale_assignment_error_is_detected() {
-		let result = Err(super::SnapshottedProxyResponse(
-			crate::proxy::ProxyError::StaleAssignment.into(),
+		let result = Err(super::SnapshottedProxyError(
+			crate::proxy::ProxyError::StaleAssignment,
 		));
 		assert!(super::is_stale_assignment(&result));
 	}
@@ -4398,6 +4431,39 @@ mod tests {
 			Some("trailers")
 		);
 		assert!(!req.headers().contains_key("x-original-url"));
+	}
+
+	#[test]
+	fn hop_by_hop_headers_strips_http2_upgrades() {
+		let mut req = ::http::Request::builder()
+			.uri("http://app/")
+			.header("connection", "upgrade")
+			.header("upgrade", "H2C, HTTP/2.0")
+			.header("http2-settings", "AAMAAABkAAQAAP__")
+			.body(http::Body::empty())
+			.expect("request should build");
+		assert!(hop_by_hop_headers(&mut req).is_none());
+		assert!(!req.headers().contains_key("connection"));
+		assert!(!req.headers().contains_key("upgrade"));
+		assert!(!req.headers().contains_key("http2-settings"));
+
+		let mut req = ::http::Request::builder()
+			.uri("http://app/")
+			.header("connection", "upgrade")
+			.header("upgrade", "websocket")
+			.header("upgrade", "h2c")
+			.body(http::Body::empty())
+			.expect("request should build");
+		hop_by_hop_headers(&mut req);
+		assert_eq!(
+			req
+				.headers()
+				.get_all("upgrade")
+				.iter()
+				.map(|v| v.to_str().unwrap())
+				.collect::<Vec<_>>(),
+			vec!["websocket"]
+		);
 	}
 
 	#[tokio::test]
@@ -4686,7 +4752,7 @@ async fn send_mirror(
 // that request policies such as `basicAuth` can read it when the
 // gateway acts as an authenticated forward proxy.
 // Preserve Trailer so Hyper's HTTP/1 encoder can forward the declared trailer fields.
-static HOP_HEADERS: [HeaderName; 7] = [
+static HOP_HEADERS: [HeaderName; 8] = [
 	header::CONNECTION,
 	// non-standard but still sent by libcurl and rejected by e.g. google
 	HeaderName::from_static("proxy-connection"),
@@ -4695,6 +4761,7 @@ static HOP_HEADERS: [HeaderName; 7] = [
 	header::TE,
 	header::TRANSFER_ENCODING,
 	header::UPGRADE,
+	HeaderName::from_static("http2-settings"),
 ];
 
 fn connection_header_tokens(headers: &HeaderMap) -> Vec<HeaderName> {
@@ -4737,7 +4804,7 @@ fn hop_by_hop_headers(req: &mut Request) -> Option<RequestUpgrade> {
 		.map(|s| s.contains("trailers"))
 		.unwrap_or(false);
 	let connection_headers = connection_header_tokens(req.headers());
-	let upgrade_type = get_upgrade_type(req.headers());
+	let upgrade_type = get_request_upgrade_type(req.headers());
 	for h in connection_headers {
 		req.headers_mut().remove(h);
 	}
@@ -4769,6 +4836,36 @@ fn hop_by_hop_headers(req: &mut Request) -> Option<RequestUpgrade> {
 	}
 }
 
+// Collects the requested upgrade protocols across all Upgrade headers, dropping HTTP/2 upgrades.
+// Once a backend accepts an upgrade the connection becomes an opaque tunnel; for HTTP/2 that would
+// let the client send arbitrary requests to the backend that bypass routing and policies.
+// Ignoring the upgrade is always safe: the client continues with HTTP/1.1.
+fn get_request_upgrade_type(headers: &HeaderMap) -> Option<HeaderValue> {
+	if !headers
+		.typed_get::<headers::Connection>()
+		.is_some_and(|con| con.contains(http::header::UPGRADE))
+	{
+		return None;
+	}
+	let protocols = headers
+		.get_all(http::header::UPGRADE)
+		.into_iter()
+		.filter_map(|value| value.to_str().ok())
+		.flat_map(|value| value.split(','))
+		.map(str::trim)
+		.filter(|p| {
+			!p.is_empty()
+				&& !p.eq_ignore_ascii_case("h2c")
+				&& !p.eq_ignore_ascii_case("h2")
+				&& !p.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("http/2"))
+		})
+		.collect::<Vec<_>>();
+	if protocols.is_empty() {
+		return None;
+	}
+	HeaderValue::from_str(&protocols.join(", ")).ok()
+}
+
 fn get_upgrade_type(headers: &HeaderMap) -> Option<HeaderValue> {
 	if let Some(con) = headers.typed_get::<headers::Connection>() {
 		if con.contains(http::header::UPGRADE) {
@@ -4783,26 +4880,37 @@ fn get_upgrade_type(headers: &HeaderMap) -> Option<HeaderValue> {
 
 // Normalize the Host header into the URI authority so the rest of the code doesn't need to care
 // whether the client supplied Host or :authority.
-fn normalize_uri(tls: Option<&TLSConnectionInfo>, req: &mut Request) -> anyhow::Result<()> {
+fn normalize_uri(is_https: bool, req: &mut Request) -> Result<(), ProxyError> {
 	debug!("request before normalization: {req:?}");
-	let host = req.headers_mut().remove(http::header::HOST);
+	let host = match req.headers_mut().entry(http::header::HOST) {
+		http::header::Entry::Occupied(e) => {
+			let (_, mut values) = e.remove_entry_mult();
+			let host = values.next();
+			// RFC 9112 §3.2: more than one Host field line is a 400.
+			if values.next().is_some() {
+				return Err(ProxyError::InvalidRequest);
+			}
+			host
+		},
+		http::header::Entry::Vacant(_) => None,
+	};
 	if req.uri().authority().is_none()
 		&& let Some(host) = host
 	{
 		let mut parts = std::mem::take(req.uri_mut()).into_parts();
 		// TODO(https://github.com/hyperium/http/pull/811) actually make this shared
-		let host = Authority::try_from(host.as_bytes())?;
+		let host = Authority::try_from(host.as_bytes()).map_err(|_| ProxyError::InvalidRequest)?;
 
 		parts.authority = Some(host);
 		if parts.path_and_query.is_some() && parts.scheme.is_none() {
 			// TODO: or always do this?
-			if tls.is_some() {
+			if is_https {
 				parts.scheme = Some(Scheme::HTTPS);
 			} else {
 				parts.scheme = Some(Scheme::HTTP);
 			}
 		}
-		*req.uri_mut() = Uri::from_parts(parts)?
+		*req.uri_mut() = Uri::from_parts(parts).map_err(|e| ProxyError::Processing(e.into()))?
 	}
 	debug!("request after normalization: {req:?}");
 	Ok(())
@@ -4844,7 +4952,7 @@ mod destination_context_tests {
 			hostname: None,
 		});
 
-		normalize_uri(None, &mut req).unwrap();
+		normalize_uri(false, &mut req).unwrap();
 		set_destination_hostname(&mut req);
 
 		assert_eq!(
@@ -4858,6 +4966,26 @@ mod destination_context_tests {
 				.and_then(|destination| destination.hostname.as_deref()),
 			Some("api.example.com")
 		);
+	}
+
+	#[test]
+	fn normalize_uri_scheme_controls_default_dynamic_port() {
+		for (is_https, expected_scheme, expected_port) in
+			[(false, Scheme::HTTP, 80), (true, Scheme::HTTPS, 443)]
+		{
+			let mut req = ::http::Request::builder()
+				.version(::http::Version::HTTP_11)
+				.uri("/plain")
+				.header(::http::header::HOST, "example.internal")
+				.body(http::Body::empty())
+				.unwrap();
+			normalize_uri(is_https, &mut req).unwrap();
+			assert_eq!(req.uri().scheme(), Some(&expected_scheme));
+			assert_eq!(
+				target_from_request(&req).unwrap(),
+				Target::from(("example.internal", expected_port))
+			);
+		}
 	}
 }
 
@@ -5013,6 +5141,8 @@ struct ResponsePolicies {
 	rate_limit_headers: HeaderMap,
 	ext_proc: Option<ExtProcRequest>,
 	gateway_ext_proc: Option<ExtProcRequest>,
+	// Applied after every response policy, see `ResponseCompressor::apply`.
+	response_compressor: Option<http::compression::ResponseCompressor>,
 	// Populated by the standard request-policy flow after conditional rate-limit policies are
 	// evaluated. The later LLM path uses these selected policies and does not re-evaluate conditions.
 	llm_request_policies: LLMRequestPolicies,
@@ -5042,7 +5172,7 @@ impl ResponsePolicies {
 		resp: &mut Response,
 		l: &mut RequestLog,
 		is_upstream_response: bool,
-	) -> Result<(), ProxyResponse> {
+	) -> Result<(), ProxyError> {
 		// A denying policy already supplied its own rate-limit headers. Otherwise,
 		// include the allowed checks' headers even on direct responses. Apply these
 		// before response policies so explicit header modifiers can still override them.
@@ -5080,16 +5210,14 @@ impl ResponsePolicies {
 				x.mutate_response(resp, l.request_snapshot.as_deref())
 					.assert_size::<{ EXT_PROC_RESPONSE_FUTURE_SIZE }>()
 					.boxed()
-					.await?
-					.apply(&mut self.response_headers)?;
+					.await?;
 				dtrace::snapshot!(Response, "ext proc", l, &resp);
 			};
 			if let Some(x) = self.gateway_ext_proc.as_mut() {
 				x.mutate_response(resp, l.request_snapshot.as_deref())
 					.assert_size::<{ EXT_PROC_RESPONSE_FUTURE_SIZE }>()
 					.boxed()
-					.await?
-					.apply(&mut self.response_headers)?;
+					.await?;
 				dtrace::snapshot!(Response, "gateway ext proc", l, &resp);
 			}
 		}
@@ -5118,6 +5246,7 @@ struct PolicyClientContext {
 	outbound: Option<OutboundCallLabels>,
 	span_writer: SpanWriter,
 	dtrace_scope: Option<String>,
+	buffer_limit: Option<http::BufferLimit>,
 }
 
 impl PolicyClient {
@@ -5133,19 +5262,29 @@ impl PolicyClient {
 	}
 
 	pub(crate) fn with_parent_extensions(&self, extensions: &::http::Extensions) -> PolicyClient {
-		let Some(span_writer) = extensions.get::<SpanWriter>().cloned() else {
+		let span_writer = extensions.get::<SpanWriter>();
+		let buffer_limit = extensions.get::<http::BufferLimit>();
+		let context = self.context.as_deref();
+		if span_writer.is_none() && buffer_limit.is_none() {
 			return self.clone();
-		};
+		}
 		PolicyClient {
 			inputs: self.inputs.clone(),
 			context: Some(Arc::new(PolicyClientContext {
 				outbound: self.outbound(),
-				span_writer,
-				dtrace_scope: self
-					.context
-					.as_ref()
-					.and_then(|context| context.dtrace_scope.clone()),
+				span_writer: span_writer
+					.or_else(|| context.map(|c| &c.span_writer))
+					.cloned()
+					.unwrap_or_default(),
+				dtrace_scope: context.and_then(|c| c.dtrace_scope.clone()),
+				buffer_limit: buffer_limit.cloned(),
 			})),
+		}
+	}
+
+	pub(crate) fn copy_parent_buffer_limit(&self, req: &mut Request) {
+		if let Some(limit) = self.context.as_ref().and_then(|c| c.buffer_limit.clone()) {
+			req.extensions_mut().insert(limit);
 		}
 	}
 
@@ -5164,6 +5303,7 @@ impl PolicyClient {
 					.map(|context| context.span_writer.clone())
 					.unwrap_or_default(),
 				dtrace_scope: None,
+				buffer_limit: self.context.as_ref().and_then(|c| c.buffer_limit.clone()),
 			})),
 		}
 	}
@@ -5179,6 +5319,7 @@ impl PolicyClient {
 					.map(|context| context.span_writer.clone())
 					.unwrap_or_default(),
 				dtrace_scope: Some(scope.into()),
+				buffer_limit: self.context.as_ref().and_then(|c| c.buffer_limit.clone()),
 			})),
 		}
 	}
@@ -5479,8 +5620,7 @@ impl PolicyClient {
 				)
 				.assert_size::<{ MAKE_BACKEND_CALL_FUTURE_SIZE }>(),
 			);
-			let result = dtrace::scope_future(self.dtrace_scope(), call).await;
-			result.map_err(ProxyResponse::downcast)
+			dtrace::scope_future(self.dtrace_scope(), call).await
 		})
 	}
 

@@ -28,12 +28,17 @@ const TRACE_POLICY_KIND: &str = "llm_cost";
 const BUILTIN_CATALOG_JSON: &str = include_str!("../../../../../catalog/model-catalog.json");
 
 #[apply(schema!)]
-#[derive(Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub enum PricingTier {
 	Standard,
 	Flex,
 	Priority,
 	Reserved,
+	Ultrafast,
+	Fast,
+	#[serde(untagged)]
+	#[cfg_attr(feature = "schema", schemars(skip))]
+	Unknown(String),
 }
 
 impl PricingTier {
@@ -58,32 +63,43 @@ impl PricingTier {
 			},
 			// https://developers.openai.com/api/docs/guides/fast-mode
 			// https://developers.openai.com/api/docs/guides/flex-processing
+			// https://developers.openai.com/api/docs/guides/ultrafast-mode
 			// https://openai.com/api-scale-tier/
-			(provider, tier)
-				if provider == openai::Provider::NAME.as_str()
-					|| provider == azure::Provider::NAME.as_str() =>
-			{
-				match tier {
-					"default" => Self::Standard,
-					"flex" => Self::Flex,
-					"fast" | "priority" => Self::Priority,
-					"scale" => Self::Reserved,
-					_ => return None,
-				}
+			(provider, tier) if provider == openai::Provider::NAME.as_str() => match tier {
+				"default" => Self::Standard,
+				"flex" => Self::Flex,
+				"fast" | "priority" => Self::Priority,
+				"scale" => Self::Reserved,
+				"ultrafast" => Self::Ultrafast,
+				_ => return None,
+			},
+			// Azure does not offer the ultrafast tier.
+			(provider, tier) if provider == azure::Provider::NAME.as_str() => match tier {
+				"default" => Self::Standard,
+				"flex" => Self::Flex,
+				"fast" | "priority" => Self::Priority,
+				"scale" => Self::Reserved,
+				_ => return None,
 			},
 			// https://platform.claude.com/docs/en/api/service-tiers
+			// https://platform.claude.com/docs/en/build-with-claude/fast-mode
+			// Fast mode is reported in `usage.speed`, which we surface as the "fast" service tier.
 			(provider, tier) if provider == anthropic::Provider::NAME.as_str() => match tier {
 				"standard" => Self::Standard,
 				"priority" => Self::Priority,
+				"fast" => Self::Fast,
 				_ => return None,
 			},
 			// https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html
 			// Anthropic models on Bedrock may report Anthropic service tiers.
+			// OpenAI models on Bedrock may be served at the ultrafast tier:
+			// https://aws.amazon.com/about-aws/whats-new/2026/09/openai-gpt-6-astra-ultrafast-on-amazon-bedrock/
 			(provider, tier) if provider == bedrock::Provider::NAME.as_str() => match tier {
 				"default" | "standard" => Self::Standard,
 				"flex" => Self::Flex,
 				"priority" => Self::Priority,
 				"reserved" => Self::Reserved,
+				"ultrafast" => Self::Ultrafast,
 				_ => return None,
 			},
 			_ => return None,
@@ -225,14 +241,12 @@ impl ModelCatalog {
 		let state = self.state.load();
 		let snapshot = &state.snapshot;
 		let primary = |resp: &LLMResponse| {
-			if let Some(provider_model) = &info.response.provider_model {
-				let projection = snapshot.project_with_missing_trace(
-					provider,
-					provider_model.as_str(),
-					resp,
-					convention,
-					false,
-				);
+			for model in [&info.response.served_model, &info.response.provider_model]
+				.into_iter()
+				.flatten()
+			{
+				let projection =
+					snapshot.project_with_missing_trace(provider, model.as_str(), resp, convention, false);
 				if projection.status != CostLookupStatus::Missing {
 					return projection;
 				}
@@ -318,6 +332,15 @@ impl agent_llm::model_catalog::ModelCatalogHandle for ModelCatalog {
 	}
 	fn get_model_tags(&self, model_id: &str) -> Option<Arc<std::collections::BTreeSet<String>>> {
 		self.state.load().snapshot.get_model_tags(model_id)
+	}
+}
+
+impl agent_llm::model_catalog::ModelCatalogHandle for CatalogSnapshot {
+	fn model_has_tag(&self, model_id: &str, tag: &str) -> bool {
+		self.model_has_tag(model_id, tag)
+	}
+	fn get_model_tags(&self, model_id: &str) -> Option<Arc<std::collections::BTreeSet<String>>> {
+		self.get_model_tags(model_id)
 	}
 }
 
@@ -501,7 +524,7 @@ impl CatalogSnapshot {
 		// Tier selection must be invariant to cache repricing below: cache tokens
 		// may move between input and their cache buckets, but their sum is stable.
 		let context_tokens = provisional_usage.context_tokens();
-		let rates = entry.effective_rates(context_tokens, pricing_tier);
+		let rates = entry.effective_rates(context_tokens, &pricing_tier);
 		if rates.is_empty() {
 			crate::proxy::dtrace::pol_event!(
 				TRACE_POLICY_KIND,
@@ -1101,6 +1124,72 @@ mod tests {
 		assert_eq!(price(100_000, None), Some(0.1));
 	}
 
+	#[test]
+	fn detect_maps_ultrafast_service_tier() {
+		// OpenAI offers an ultrafast tier:
+		// https://developers.openai.com/api/docs/guides/ultrafast-mode
+		assert_eq!(
+			PricingTier::detect(openai::Provider::NAME.as_str(), "ultrafast"),
+			Some(PricingTier::Ultrafast)
+		);
+		// Bedrock offers it for OpenAI models:
+		// https://aws.amazon.com/about-aws/whats-new/2026/10/openai-gpt-sol-ultrafast-amazon/
+		assert_eq!(
+			PricingTier::detect(bedrock::Provider::NAME.as_str(), "ultrafast"),
+			Some(PricingTier::Ultrafast)
+		);
+		// Azure does not offer ultrafast.
+		assert_eq!(
+			PricingTier::detect(azure::Provider::NAME.as_str(), "ultrafast"),
+			None
+		);
+		// Existing mappings are unchanged.
+		assert_eq!(
+			PricingTier::detect(openai::Provider::NAME.as_str(), "fast"),
+			Some(PricingTier::Priority)
+		);
+		assert_eq!(
+			PricingTier::detect(azure::Provider::NAME.as_str(), "priority"),
+			Some(PricingTier::Priority)
+		);
+		assert_eq!(
+			PricingTier::detect(openai::Provider::NAME.as_str(), "default"),
+			Some(PricingTier::Standard)
+		);
+	}
+
+	#[test]
+	fn ultrafast_tier_rates_are_applied() {
+		let catalog = CatalogSnapshot::parse(
+			r#"{"providers":{"openai":{"models":{"m":{
+				"rates":{"input":"1"},
+				"tiers":[
+					{"serviceTier":"ultrafast","rates":{"input":"6"}}
+				]
+			}}}}}"#,
+		)
+		.unwrap();
+		let price = |tokens: u64, served_tier: Option<&str>| {
+			catalog
+				.price(
+					openai::Provider::NAME.as_str(),
+					"m",
+					&LLMResponse {
+						input_tokens: Some(tokens),
+						service_tier: served_tier.map(Into::into),
+						..Default::default()
+					},
+					CacheTokenConvention::InputIncludesCache,
+				)
+				.0
+		};
+		// Served at ultrafast: the ultrafast tier rate applies.
+		assert_eq!(price(100_000, Some("ultrafast")), Some(0.6));
+		// Served at default: base rates apply.
+		assert_eq!(price(100_000, Some("default")), Some(0.1));
+		assert_eq!(price(100_000, None), Some(0.1));
+	}
+
 	fn test_catalog(input_rate: &str) -> String {
 		format!(
 			r#"{{"providers":{{"openai":{{"models":{{"my-model":{{"rates":{{"input":"{input_rate}","output":"2"}}}}}}}}}}}}"#
@@ -1145,16 +1234,11 @@ mod tests {
 	fn test_llm_info(request_model: &str, provider_model: Option<&str>) -> LLMInfo {
 		LLMInfo {
 			request: crate::llm::LLMRequest {
-				input_tokens: None,
 				input_format: crate::llm::InputFormat::Completions,
 				cache_convention: CacheTokenConvention::InputIncludesCache,
 				request_model: request_model.into(),
-				original_model: None,
 				provider: "openai".into(),
-				streaming: false,
-				params: Default::default(),
-				prompt: None,
-				provider_state: None,
+				..Default::default()
 			},
 			response: LLMResponse {
 				input_tokens: Some(1_000_000),
@@ -2038,6 +2122,16 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn builtin_catalog_has_no_client_endpoints_for_gemini_decision_model() {
+		let catalog = ModelCatalog::new(Vec::new()).await.unwrap();
+		let snapshot = catalog.snapshot();
+		let decision_model = snapshot
+			.model(gemini::Provider::NAME.as_str(), "gemini-decision-1")
+			.unwrap();
+		assert_eq!(decision_model.endpoints.as_deref(), Some(&[][..]));
+	}
+
+	#[tokio::test]
 	async fn file_catalog_reloads_after_in_place_and_rename_updates() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("catalog.json");
@@ -2115,5 +2209,28 @@ mod tests {
 		.await
 		.unwrap_err();
 		assert!(err.to_string().contains("invalid inline model catalog"));
+	}
+
+	#[test]
+	fn builtin_vertex_claude_models_resolve_from_response_model() {
+		let catalog = model::from_json(BUILTIN_CATALOG_JSON).unwrap();
+		let provider = vertex::Provider::NAME;
+		let keys: Vec<&String> = catalog.providers[provider.as_str()]
+			.models
+			.keys()
+			.filter(|k| k.starts_with("claude-"))
+			.collect();
+		assert!(!keys.is_empty());
+		for key in keys {
+			let returned = match key.split_once('@') {
+				Some((name, "default")) => name.to_string(),
+				Some((name, date)) => format!("{name}-{date}"),
+				None => key.to_string(),
+			};
+			let (id, _) = catalog
+				.resolve_entry(&provider, &returned)
+				.unwrap_or_else(|| panic!("{returned} does not resolve"));
+			assert_eq!(id, key, "{returned}");
+		}
 	}
 }

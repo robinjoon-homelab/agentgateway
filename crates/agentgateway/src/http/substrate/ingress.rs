@@ -49,6 +49,24 @@ enum ResumeError {
 }
 
 impl ResumeError {
+	fn route_outcome(&self) -> RouteOutcome {
+		match self {
+			Self::ParkingFull => RouteOutcome::NoCapacity,
+			Self::InvalidResponse(_) => RouteOutcome::ResumeError,
+			Self::Status(status) => match status.code() {
+				Code::Cancelled => RouteOutcome::Cancelled,
+				Code::DeadlineExceeded => RouteOutcome::Timeout,
+				Code::ResourceExhausted => RouteOutcome::NoCapacity,
+				Code::FailedPrecondition => RouteOutcome::FailedPrecondition,
+				Code::Aborted => RouteOutcome::LockConflict,
+				Code::NotFound => RouteOutcome::NotFound,
+				Code::Unavailable => RouteOutcome::Unavailable,
+				Code::PermissionDenied => RouteOutcome::Denied,
+				_ => RouteOutcome::ResumeError,
+			},
+		}
+	}
+
 	fn into_proxy_error(self, actor: &ActorRef) -> ProxyError {
 		let (status, body, reason) = match self {
 			Self::ParkingFull => (
@@ -458,7 +476,8 @@ impl SubstrateIngress {
 				&& matches!(
 					status.code(),
 					Code::FailedPrecondition | Code::ResourceExhausted | Code::Unavailable
-				) && status_reason(status).as_deref() != Some(REASON_TERMINAL_STATE))
+				)
+				&& status_reason(status).as_deref() != Some(REASON_TERMINAL_STATE))
 	}
 
 	async fn resolve(&self, client: &PolicyClient, actor: ActorRef) -> ResolutionResult {
@@ -566,7 +585,7 @@ impl SubstrateRequestState {
 			.and_then(|current| current.uid.clone())
 	}
 
-	pub(crate) async fn resolve_target(&mut self) -> Result<Target, crate::proxy::ProxyResponse> {
+	pub(crate) async fn resolve_target(&mut self) -> Result<Target, ProxyError> {
 		if let Some(current) = self.current.as_ref() {
 			self.route_outcome = Some(RouteOutcome::Ok);
 			pol_event!(
@@ -617,7 +636,7 @@ impl SubstrateRequestState {
 				Ok(Target::Address(target))
 			},
 			Err((error, source)) => {
-				self.route_outcome = Some(RouteOutcome::ResumeError);
+				self.route_outcome = Some(error.route_outcome());
 				pol_event!(
 					TRACE_POLICY_KIND,
 					Severity::Error,
@@ -652,7 +671,7 @@ impl SubstrateRequestState {
 						"substrate request parking capacity exhausted"
 					),
 				}
-				Err(error.into_proxy_error(&self.actor).into())
+				Err(error.into_proxy_error(&self.actor))
 			},
 		}
 	}
@@ -688,7 +707,7 @@ impl RequestPolicyTrait for SubstrateIngress {
 		client: &PolicyClient,
 		log: &mut RequestLog,
 		req: &mut Request,
-	) -> Result<PolicyResponse, crate::proxy::ProxyResponse> {
+	) -> Result<PolicyResponse, ProxyError> {
 		let connect_authority = req
 			.extensions()
 			.get::<crate::transport::stream::ConnectAuthority>()
@@ -731,14 +750,11 @@ impl RequestPolicyTrait for SubstrateIngress {
 			.filter(|(_, name)| !name.contains('/'))
 			.filter(|(atespace, name)| valid_resource_name(atespace) && valid_resource_name(name))
 		else {
-			return Err(
-				ProxyError::SubstrateIngressFailed(
-					StatusCode::NOT_FOUND,
-					format!("invalid {TARGET_ACTOR_HEADER:?}: expected <atespace>/<actor>"),
-					None,
-				)
-				.into(),
-			);
+			return Err(ProxyError::SubstrateIngressFailed(
+				StatusCode::NOT_FOUND,
+				format!("invalid {TARGET_ACTOR_HEADER:?}: expected <atespace>/<actor>"),
+				None,
+			));
 		};
 
 		let actor = ActorRef {
@@ -835,6 +851,30 @@ mod tests {
 					.as_ref(),
 				expected.as_bytes()
 			);
+		}
+	}
+
+	#[test]
+	fn resume_errors_keep_substrate_route_outcomes() {
+		for (error, expected) in [
+			(
+				super::ResumeError::Status(Status::permission_denied("denied")),
+				super::RouteOutcome::Denied,
+			),
+			(
+				super::ResumeError::Status(Status::not_found("missing")),
+				super::RouteOutcome::NotFound,
+			),
+			(
+				super::ResumeError::Status(Status::unavailable("down")),
+				super::RouteOutcome::Unavailable,
+			),
+			(
+				super::ResumeError::ParkingFull,
+				super::RouteOutcome::NoCapacity,
+			),
+		] {
+			assert_eq!(error.route_outcome(), expected);
 		}
 	}
 

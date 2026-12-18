@@ -8,8 +8,8 @@ use tonic::Code;
 
 use super::{ActorIdentity, EgressActorResolution, TRACE_POLICY_KIND};
 use crate::http::{PolicyResponse, Request};
+use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::{DynamicBackendOverride, PolicyClient};
-use crate::proxy::{ProxyError, ProxyResponse};
 use crate::store::RequestPolicyTrait;
 use crate::telemetry::log::RequestLog;
 use crate::telemetry::metrics::{OutboundCallKind, OutboundCallSubtype};
@@ -121,7 +121,7 @@ impl RequestPolicyTrait for SubstrateEgress {
 		client: &PolicyClient,
 		log: &mut RequestLog,
 		req: &mut Request,
-	) -> Result<PolicyResponse, ProxyResponse> {
+	) -> Result<PolicyResponse, ProxyError> {
 		let identity = req
 			.extensions()
 			.get::<ActorIdentity>()
@@ -173,20 +173,39 @@ pub(crate) fn reject_upgrade(req: &Request) -> Result<(), ProxyError> {
 	{
 		return Ok(());
 	}
+	let has_token = |header, token: &str| {
+		req
+			.headers()
+			.get_all(header)
+			.iter()
+			.filter_map(|value| value.to_str().ok())
+			.flat_map(|value| value.split(','))
+			.any(|value| value.trim().eq_ignore_ascii_case(token))
+	};
 	let websocket = req
 		.headers()
 		.get_all(::http::header::UPGRADE)
 		.iter()
-		.filter_map(|value| value.to_str().ok())
-		.flat_map(|value| value.split(','))
-		.any(|token| token.trim().eq_ignore_ascii_case("websocket"));
-	Err(ProxyError::SubstrateEgressUpgradeDenied(if websocket {
-		"WebSocket egress is not supported"
-	} else if req.method() == ::http::Method::CONNECT {
-		"CONNECT egress is not supported"
-	} else {
-		"HTTP upgrades, including CONNECT, are denied for actor egress"
-	}))
+		.all(|value| {
+			value.to_str().is_ok_and(|value| {
+				value
+					.split(',')
+					.all(|token| token.trim().eq_ignore_ascii_case("websocket"))
+			})
+		});
+	if req.method() == ::http::Method::GET
+		&& has_token(::http::header::CONNECTION, "upgrade")
+		&& websocket
+	{
+		return Ok(());
+	}
+	Err(ProxyError::SubstrateEgressUpgradeDenied(
+		if req.method() == ::http::Method::CONNECT {
+			"CONNECT egress is not supported"
+		} else {
+			"Only WebSocket upgrades are supported for actor egress"
+		},
+	))
 }
 
 impl SubstrateEgress {
@@ -196,11 +215,11 @@ impl SubstrateEgress {
 		identity: &ActorIdentity,
 		effects: Option<&protos::ateapi::HttpRuleEffects>,
 		req: &mut Request,
-	) -> Result<(), ProxyResponse> {
+	) -> Result<(), ProxyError> {
 		let Some(effects) = effects else {
 			return Ok(());
 		};
-		for injection in &effects.replace_headers {
+		for injection in credential_injections(effects, req.uri().path()) {
 			if !req.headers().contains_key(&injection.header) {
 				continue;
 			}
@@ -211,12 +230,9 @@ impl SubstrateEgress {
 				},
 				("", Some(source)) => self.actor_jwt(client, identity, source).await?,
 				_ => {
-					return Err(
-						ProxyError::SubstrateEgressDenied(
-							"credential effect must specify exactly one credential source".to_owned(),
-						)
-						.into(),
-					);
+					return Err(ProxyError::SubstrateEgressDenied(
+						"credential effect must specify exactly one credential source".to_owned(),
+					));
 				},
 			};
 			let (name, value) = credential_header(injection, secret)?;
@@ -230,7 +246,7 @@ impl SubstrateEgress {
 		client: &PolicyClient,
 		identity: &ActorIdentity,
 		source: &protos::ateapi::ActorJwtSource,
-	) -> Result<Vec<u8>, ProxyResponse> {
+	) -> Result<Vec<u8>, ProxyError> {
 		let mut audiences = source.audiences.clone();
 		audiences.sort_unstable();
 		let key = CredentialCacheKey {
@@ -283,7 +299,7 @@ impl SubstrateEgress {
 		identity: &ActorIdentity,
 		provider: &CredentialProvider,
 		uri: &str,
-	) -> Result<Vec<u8>, ProxyResponse> {
+	) -> Result<Vec<u8>, ProxyError> {
 		let actor_identity = actor_spiffe_uri(&identity.atespace, &identity.actor_name);
 		let key = CredentialCacheKey {
 			actor_identity: actor_identity.clone(),
@@ -328,7 +344,7 @@ impl SubstrateEgress {
 		Ok(secret)
 	}
 
-	fn provider_for_uri(&self, uri: &str) -> Result<&CredentialProvider, ProxyResponse> {
+	fn provider_for_uri(&self, uri: &str) -> Result<&CredentialProvider, ProxyError> {
 		let name = provider_name(uri)
 			.ok_or_else(|| ProxyError::SubstrateEgressDenied(format!("invalid credential URI: {uri}")))?;
 		self
@@ -338,13 +354,78 @@ impl SubstrateEgress {
 			.ok_or_else(|| {
 				ProxyError::SubstrateEgressDenied(format!("no credential provider configured for {name}"))
 			})
-			.map_err(Into::into)
 	}
 }
 
 fn provider_name(uri: &str) -> Option<&str> {
 	let authority = uri.strip_prefix("ate-secret://")?.split('/').next()?;
 	(!authority.is_empty() && !authority.contains(['?', '#', '@', ':'])).then_some(authority)
+}
+
+fn credential_injections<'a>(
+	effects: &'a protos::ateapi::HttpRuleEffects,
+	path: &str,
+) -> Vec<&'a protos::ateapi::CredentialHeader> {
+	let canonical = canonical_path(path);
+	let mut selected: Vec<(&str, Option<&protos::ateapi::CredentialHeader>)> = Vec::new();
+	for injection in &effects.replace_headers {
+		let matched = injection.path_prefix.is_empty()
+			|| canonical
+				&& canonical_path(&injection.path_prefix)
+				&& path_prefix_matches(&injection.path_prefix, path);
+		if let Some((_, current)) = selected
+			.iter_mut()
+			.find(|(header, _)| header.eq_ignore_ascii_case(&injection.header))
+		{
+			if matched
+				&& current.is_none_or(|current| injection.path_prefix.len() > current.path_prefix.len())
+			{
+				*current = Some(injection);
+			}
+		} else {
+			selected.push((
+				&injection.header,
+				if matched { Some(injection) } else { None },
+			));
+		}
+	}
+	selected
+		.into_iter()
+		.filter_map(|(_, injection)| injection)
+		.collect()
+}
+
+fn path_prefix_matches(prefix: &str, path: &str) -> bool {
+	path.starts_with(prefix)
+		&& (path.len() == prefix.len()
+			|| prefix.ends_with('/')
+			|| path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+fn canonical_path(path: &str) -> bool {
+	if !path.starts_with('/')
+		|| path
+			.bytes()
+			.any(|byte| byte <= b' ' || byte >= 0x7f || matches!(byte, b'\\' | b'?' | b'#'))
+	{
+		return false;
+	}
+	let lower = path.to_ascii_lowercase();
+	if ["%2e", "%2f", "%5c"]
+		.iter()
+		.any(|encoded| lower.contains(encoded))
+	{
+		return false;
+	}
+	let mut segments = path[1..].split('/').peekable();
+	while let Some(segment) = segments.next() {
+		if (segment.is_empty() && segments.peek().is_some())
+			|| matches!(segment.split(';').next(), Some("." | ".."))
+		{
+			return false;
+		}
+	}
+	true
 }
 
 fn actor_spiffe_uri(atespace: &str, actor_name: &str) -> String {
@@ -356,17 +437,14 @@ fn actor_spiffe_uri(atespace: &str, actor_name: &str) -> String {
 fn credential_header(
 	injection: &protos::ateapi::CredentialHeader,
 	secret: Vec<u8>,
-) -> Result<(HeaderName, HeaderValue), ProxyResponse> {
+) -> Result<(HeaderName, HeaderValue), ProxyError> {
 	let name = HeaderName::from_str(&injection.header).map_err(|error| {
 		ProxyError::SubstrateEgressDenied(format!("invalid credential header: {error}"))
 	})?;
 	if protected_credential_header(&name) {
-		return Err(
-			ProxyError::SubstrateEgressDenied(format!(
-				"credential effects cannot modify protected header {name}"
-			))
-			.into(),
-		);
+		return Err(ProxyError::SubstrateEgressDenied(format!(
+			"credential effects cannot modify protected header {name}"
+		)));
 	}
 	let secret = credential_secret(secret)?;
 	let mut value = injection.prefix.as_bytes().to_vec();
@@ -415,16 +493,13 @@ fn actor_jwt_error(status: tonic::Status) -> ProxyError {
 	}
 }
 
-fn credential_secret(secret: Vec<u8>) -> Result<Vec<u8>, ProxyResponse> {
+fn credential_secret(secret: Vec<u8>) -> Result<Vec<u8>, ProxyError> {
 	let secret = secret.strip_suffix(b"\n").unwrap_or(&secret);
 	let secret = secret.strip_suffix(b"\r").unwrap_or(secret);
 	if secret.is_empty() || secret.iter().any(|byte| byte.is_ascii_control()) {
-		return Err(
-			ProxyError::SubstrateEgressUnavailable(
-				"credential provider returned an unusable secret".to_owned(),
-			)
-			.into(),
-		);
+		return Err(ProxyError::SubstrateEgressUnavailable(
+			"credential provider returned an unusable secret".to_owned(),
+		));
 	}
 	Ok(secret.to_vec())
 }
@@ -533,7 +608,7 @@ enum MatchPhase {
 fn matching_rule<'a>(
 	policy: &'a protos::ateapi::EgressPolicy,
 	req: &Request,
-) -> Result<&'a protos::ateapi::EgressRule, ProxyResponse> {
+) -> Result<&'a protos::ateapi::EgressRule, ProxyError> {
 	let destination = req
 		.extensions()
 		.get::<cel::DestinationContext>()
@@ -557,7 +632,7 @@ fn matching_rule<'a>(
 		phase,
 	)
 	.ok_or_else(|| {
-		ProxyError::SubstrateEgressDenied("actor egress policy denied destination".to_owned()).into()
+		ProxyError::SubstrateEgressDenied("actor egress policy denied destination".to_owned())
 	})
 }
 
@@ -771,6 +846,43 @@ mod tests {
 				.is_ok(),
 				allowed
 			);
+		}
+	}
+
+	#[test]
+	fn only_websocket_upgrades_are_allowed() {
+		for (method, connection, upgrade, allowed) in [
+			(
+				::http::Method::GET,
+				Some("upgrade"),
+				Some("websocket"),
+				true,
+			),
+			(
+				::http::Method::GET,
+				Some("keep-alive, Upgrade"),
+				Some("WebSocket"),
+				true,
+			),
+			(
+				::http::Method::POST,
+				Some("upgrade"),
+				Some("websocket"),
+				false,
+			),
+			(::http::Method::GET, None, Some("websocket"), false),
+			(::http::Method::GET, Some("upgrade"), Some("h2c"), false),
+			(::http::Method::CONNECT, None, None, false),
+		] {
+			let mut builder = ::http::Request::builder().method(method).uri("http://app/");
+			if let Some(connection) = connection {
+				builder = builder.header(::http::header::CONNECTION, connection);
+			}
+			if let Some(upgrade) = upgrade {
+				builder = builder.header(::http::header::UPGRADE, upgrade);
+			}
+			let request = builder.body(crate::http::Body::empty()).unwrap();
+			assert_eq!(reject_upgrade(&request).is_ok(), allowed);
 		}
 	}
 
@@ -993,6 +1105,7 @@ mod tests {
 				prefix: "Bearer ".to_owned(),
 				credential_uri: "ate-secret://kubernetes.io/default/token".to_owned(),
 				actor_jwt: None,
+				path_prefix: String::new(),
 			},
 			b"token\n".to_vec(),
 		)
@@ -1021,6 +1134,7 @@ mod tests {
 				prefix: String::new(),
 				credential_uri: "ate-secret://kubernetes.io/default/token".to_owned(),
 				actor_jwt: None,
+				path_prefix: String::new(),
 			};
 			assert!(credential_header(&injection, b"token".to_vec()).is_err());
 		}
@@ -1052,9 +1166,47 @@ mod tests {
 			prefix: "Bearer ".to_owned(),
 			credential_uri: "ate-secret://kubernetes.io/default/token".to_owned(),
 			actor_jwt: None,
+			path_prefix: String::new(),
 		};
 		assert!(credential_header(&injection, Vec::new()).is_err());
 		assert!(credential_header(&injection, b"bad\nsecret".to_vec()).is_err());
+	}
+
+	#[test]
+	fn credential_injections_use_the_longest_safe_path_prefix() {
+		let injection =
+			|header: &str, prefix: &str, path_prefix: &str| protos::ateapi::CredentialHeader {
+				header: header.to_owned(),
+				prefix: prefix.to_owned(),
+				credential_uri: format!("ate-secret://provider{path_prefix}"),
+				path_prefix: path_prefix.to_owned(),
+				..Default::default()
+			};
+		let effects = protos::ateapi::HttpRuleEffects {
+			replace_headers: vec![
+				injection("Authorization", "Bearer ", "/api/"),
+				injection("authorization", "Basic ", ""),
+				injection("X-Api-Key", "", "/api/"),
+				injection("AUTHORIZATION", "Token ", "/api/v4"),
+			],
+		};
+		for (path, prefixes) in [
+			("/repo", vec!["Basic "]),
+			("/api/users", vec!["Bearer ", ""]),
+			("/api/v4/projects", vec!["Token ", ""]),
+			("/api/v40", vec!["Bearer ", ""]),
+			("/api/../admin", vec!["Basic "]),
+			("/api/%2e%2e/admin", vec!["Basic "]),
+			("/api//v4", vec!["Basic "]),
+		] {
+			assert_eq!(
+				credential_injections(&effects, path)
+					.into_iter()
+					.map(|injection| injection.prefix.as_str())
+					.collect::<Vec<_>>(),
+				prefixes
+			);
+		}
 	}
 
 	#[test]

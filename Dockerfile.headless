@@ -5,8 +5,8 @@
 # must be supplied at runtime through backendTLS.root.
 #
 #   docker buildx build -f Dockerfile.headless \
-#     --platform linux/amd64,linux/arm64 --provenance=false --pull \
-#     --build-arg VERSION=1.7.0-homelab-<short-revision> \
+#     --platform linux/amd64 --provenance=false --pull \
+#     --build-arg VERSION=1.8.1-homelab-<short-revision> \
 #     --build-arg GIT_REVISION=<revision of the Rust source> \
 #     -t <registry>/agentgateway:<tag> --push .
 #
@@ -22,7 +22,7 @@ ARG BINARY_SOURCE=compiled
 
 # The compiler runs on the build platform and cross-compiles when the target differs,
 # because a fat-LTO build under QEMU is impractically slow.
-FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.99.0-trixie@sha256:81015672d6939b0265f09adf96d5de125482bb1330106076956b0518e74edc90 AS compiled-binary
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS compiled-binary
 ARG BUILDARCH
 ARG TARGETARCH
 ARG VERSION
