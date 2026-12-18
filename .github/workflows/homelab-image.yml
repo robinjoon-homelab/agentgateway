@@ -102,12 +102,11 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: true
+      # The cluster is a single amd64 node; images for other architectures would never be pulled.
       matrix:
         include:
           - arch: amd64
             runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
     steps:
       - name: Check out the source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -238,7 +237,7 @@ jobs:
 
           sources=()
           expected=()
-          for arch in amd64 arm64; do
+          for arch in amd64; do
             archive="images/image-${arch}/image.tar"
             digest="$(tar -xOf "$archive" index.json | jq -er '.manifests | if length == 1 then .[0].digest else error("expected one manifest") end')"
             skopeo copy --retry-times 3 --preserve-digests "oci-archive:${archive}" "docker://${repository}:${IMAGE_TAG}-${arch}"

@@ -74,9 +74,11 @@ class HomelabImageWorkflowTest(unittest.TestCase):
         self.assertIn("app: zot", self.publish)
         self.assertIn("app: harness", self.publish)
 
-    def test_builds_natively_on_both_architectures(self):
+    def test_builds_only_for_the_amd64_cluster(self):
         self.assertIn("arch: amd64\n            runner: ubuntu-24.04\n", self.build)
-        self.assertIn("arch: arm64\n            runner: ubuntu-24.04-arm\n", self.build)
+        self.assertNotIn("arm64", self.build)
+        self.assertIn("for arch in amd64; do\n", self.publish)
+        self.assertNotIn("arm64", self.publish)
         self.assertIn("file: Dockerfile.headless", self.build)
         self.assertIn("push: false", self.build)
 
