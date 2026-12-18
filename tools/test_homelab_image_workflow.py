@@ -29,7 +29,8 @@ class HomelabImageWorkflowTest(unittest.TestCase):
     def test_every_build_input_triggers_pull_requests_and_pushes(self):
         # Dockerfile.headless copies all of tools/, and crates/core/build.rs runs a script from it.
         self.assertIn("COPY tools ./tools", (ROOT / "Dockerfile.headless").read_text())
-        for path in (".cargo/**", ".github/actions/setup-rust/**", ".github/workflows/homelab-image.yml",
+        for path in (".cargo/**", ".github/actions/rust-build-cache/**", ".github/actions/setup-rust/**",
+                     ".github/workflows/homelab-image.yml",
                      "Cargo.lock", "Cargo.toml", "Dockerfile.headless", "catalog/**", "crates/**",
                      "rust-toolchain.toml", "tools/**"):
             self.assertEqual(self.triggers.count(f"      - {path}\n"), 2, path)
@@ -38,7 +39,7 @@ class HomelabImageWorkflowTest(unittest.TestCase):
         self.assertIn("github.repository == 'robinjoon-homelab/agentgateway' &&", self.publish)
         self.assertIn("github.ref == 'refs/heads/main' &&", self.publish)
         self.assertIn("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')", self.publish)
-        self.assertIn("needs: build", self.publish)
+        self.assertIn("needs: [policy, regression, build]\n", self.publish)
         self.assertEqual(self.triggers.count("branches: [main]"), 2)
         self.assertNotIn("pull_request_target", self.workflow)
         self.assertNotIn("tags:\n    -", self.triggers)
@@ -91,20 +92,37 @@ class HomelabImageWorkflowTest(unittest.TestCase):
         self.assertIn("type=docker,name=agentgateway-verify:", self.build)
         self.assertLess(self.build.index("different layers"), self.build.index("tools/verify_headless_image.sh"))
 
-    def test_regression_tests_gate_the_build(self):
+    def test_publication_waits_for_policy_regression_and_build(self):
+        # The build runs beside the regression tests, so publish must need both directly.
         self.regression = job(self.workflow, "regression")
-        self.assertIn("needs: [policy, regression]", self.build)
+        self.assertIn("needs: policy\n", self.build)
+        self.assertIn("needs: [policy, regression, build]\n", self.publish)
+        # A status function in the condition would drop the implicit success() requirement.
+        for function in ("always()", "failure()", "cancelled()", "success()"):
+            self.assertNotIn(function, self.publish)
         self.assertIn("--locked", self.regression)
         for test_filter in ("dynamic_ca", "test_target_", "dynamic_backend_guard_covers",
                             "connect::", "tls::", "dfp::"):
             self.assertIn(test_filter, self.regression)
         self.assertNotIn("id-token", self.regression)
 
-    def test_rust_builds_run_one_job_at_a_time(self):
-        self.assertIn('CARGO_BUILD_JOBS: "1"', job(self.workflow, "regression"))
+    def test_rust_builds_use_the_runner_cpus(self):
+        self.assertIn('CARGO_BUILD_JOBS: "4"', job(self.workflow, "regression"))
+        self.assertIn("            CARGO_BUILD_JOBS=4\n", self.build)
+        # The Dockerfile default stays at one job for manual builds; CI passes the build arg.
         dockerfile = (ROOT / "Dockerfile.headless").read_text()
         self.assertIn("ARG CARGO_BUILD_JOBS=1\n", dockerfile)
         self.assertIn('CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS"', dockerfile)
+
+    def test_regression_tests_use_the_rust_build_cache(self):
+        regression = job(self.workflow, "regression")
+        self.assertIn("uses: ./.github/actions/rust-build-cache\n", regression)
+        self.assertIn("cache-key: homelab-regression\n", regression)
+        self.assertIn('save: "true"\n', regression)
+        self.assertIn("fetch-depth: 0\n", regression)
+        # Only the regression job restores Rust build artifacts.
+        self.assertNotIn("rust-build-cache", self.build)
+        self.assertNotIn("rust-build-cache", self.publish)
 
     def test_verifies_against_a_pinned_harness_revision(self):
         self.assertRegex(self.workflow, r"HARNESS_CONFIG_REVISION: [0-9a-f]{40}\n")

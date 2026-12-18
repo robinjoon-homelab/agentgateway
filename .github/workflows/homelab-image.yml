@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths:
       - .cargo/**
+      - .github/actions/rust-build-cache/**
       - .github/actions/setup-rust/**
       - .github/workflows/homelab-image.yml
       - Cargo.lock
@@ -23,6 +24,7 @@ on:
     branches: [main]
     paths:
       - .cargo/**
+      - .github/actions/rust-build-cache/**
       - .github/actions/setup-rust/**
       - .github/workflows/homelab-image.yml
       - Cargo.lock
@@ -77,16 +79,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      # One job at a time limits peak memory; rustc has been killed for memory on smaller hosts.
-      CARGO_BUILD_JOBS: "1"
+      # Standard ubuntu-24.04 runners for public repositories have 4 vCPUs and 16 GB.
+      CARGO_BUILD_JOBS: "4"
       CARGO_TEST: cargo test --locked -p agentgateway --no-default-features --features crypto-aws-lc,jemalloc,mimalloc --profile quick-release
     steps:
       - name: Check out the source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+          # The Rust build cache restores source mtimes from each path's history.
+          fetch-depth: 0
+      # Pull requests save too, so the next push to the same pull request reuses the build.
+      # GitHub scopes a pull request's cache to that pull request; main never restores it.
+      - name: Set up Rust with the build cache
+        uses: ./.github/actions/rust-build-cache
+        with:
+          cache-key: homelab-regression
+          save: "true"
       - name: Run the unit tests
         run: |
           $CARGO_TEST --lib -- dynamic_ca test_target_ dynamic_backend_guard_covers
@@ -96,7 +105,8 @@ jobs:
 
   build:
     name: Build and verify (${{ matrix.arch }})
-    needs: [policy, regression]
+    # Runs beside the regression tests; publish waits for both.
+    needs: policy
     if: github.repository == 'robinjoon-homelab/agentgateway'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
@@ -132,6 +142,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.metadata.outputs.version }}
             GIT_REVISION=${{ github.sha }}
+            CARGO_BUILD_JOBS=4
           cache-from: type=gha,scope=homelab-image-${{ matrix.arch }}
           cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope=homelab-image-{0}', matrix.arch) || '' }}
           provenance: false
@@ -171,7 +182,7 @@ jobs:
 
   publish:
     name: Publish and request release
-    needs: build
+    needs: [policy, regression, build]
     if: >-
       github.repository == 'robinjoon-homelab/agentgateway' &&
       github.ref == 'refs/heads/main' &&
