@@ -579,12 +579,17 @@ pub struct Config {
 	pub max_ttl: Option<Duration>,
 }
 
+/// Rejects a resolved dynamic backend address, checked after DNS resolution. With the default
+/// CIDR list this is the pre-v1.8.1 rule: loopback, link-local, and an unspecified address with a
+/// non-zero port. The port condition cannot be written as a CIDR, so it is checked here.
 fn check_dynamic_backend_address(
 	dest: SocketAddr,
 	blocked_cidrs: &[IpNet],
 ) -> Result<(), ProxyError> {
 	let ip = dest.ip().to_canonical();
-	if blocked_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
+	if (ip.is_unspecified() && dest.port() != 0)
+		|| blocked_cidrs.iter().any(|cidr| cidr.contains(&ip))
+	{
 		return Err(ProxyError::DynamicBackendAddressDenied);
 	}
 	Ok(())
@@ -1076,35 +1081,72 @@ mod tests {
 		assert!(deadline <= std::time::Instant::now() + max_age);
 	}
 
+	/// check_not_loopback as it was before upstream v1.8.1. The default filter must match it.
+	fn denied_before_v1_8_1(dest: SocketAddr) -> bool {
+		let ip = dest.ip().to_canonical();
+		let link_local = match ip {
+			std::net::IpAddr::V4(ip) => ip.is_link_local(),
+			std::net::IpAddr::V6(ip) => ip.is_unicast_link_local(),
+		};
+		ip.is_loopback() || link_local || (ip.is_unspecified() && dest.port() != 0)
+	}
+
+	// Named for the CI regression filter, which selects dynamic_backend_guard_covers.
 	#[test]
-	fn dynamic_backend_address_filter_rejects_unsafe_destinations() {
+	fn dynamic_backend_guard_covers_the_pre_v1_8_1_address_set() {
 		let blocked_cidrs = crate::BackendConfig::default().dynamic_backend_blocked_cidrs;
 		for address in [
-			"0.0.0.0:0",
-			"0.1.2.3:80",
+			"0.0.0.0:80",
 			"127.0.0.1:80",
+			"127.255.255.254:80",
+			"169.254.0.1:80",
 			"169.254.169.254:80",
 			"[::]:80",
 			"[::1]:80",
 			"[fe80::1]:80",
-			"[fd20:ce::254]:80",
-			"[fd00:ec2::254]:80",
-			"[fd00:ec2::23]:80",
+			"[febf:ffff::1]:80",
+			"[::ffff:0.0.0.0]:80",
 			"[::ffff:127.0.0.1]:80",
+			"[::ffff:169.254.169.254]:80",
 		] {
+			let dest: SocketAddr = address.parse().unwrap();
+			assert!(denied_before_v1_8_1(dest), "{address} was denied before v1.8.1");
 			assert!(
-				check_dynamic_backend_address(address.parse().unwrap(), &blocked_cidrs).is_err(),
+				matches!(
+					check_dynamic_backend_address(dest, &blocked_cidrs),
+					Err(ProxyError::DynamicBackendAddressDenied)
+				),
 				"{address} should be denied"
 			);
 		}
+		// Upstream v1.8.1 also denied 0.0.0.0/8, unspecified addresses with port 0, and cloud
+		// metadata IPv6 addresses. The fork keeps allowing them, as before.
 		for address in [
+			"0.0.0.0:0",
+			"[::]:0",
+			"[::ffff:0.0.0.0]:0",
+			"0.1.2.3:80",
+			"126.255.255.255:80",
+			"128.0.0.1:80",
+			"169.253.255.255:80",
+			"169.255.0.1:80",
 			"10.0.0.1:80",
 			"192.168.1.1:80",
-			"[fd00::1]:80",
 			"1.1.1.1:80",
+			"[::2]:80",
+			"[fec0::1]:80",
+			"[fd00::1]:80",
+			"[fd20:ce::254]:80",
+			"[fd00:ec2::254]:80",
+			"[fd00:ec2::23]:80",
+			"[2001:db8::10]:80",
+			"[::ffff:10.0.0.1]:80",
+			"[::ffff:1.1.1.1]:80",
 		] {
+			let dest: SocketAddr = address.parse().unwrap();
+			assert!(!denied_before_v1_8_1(dest), "{address} was allowed before v1.8.1");
 			assert!(
-				check_dynamic_backend_address(address.parse().unwrap(), &blocked_cidrs).is_ok(),
+				check_dynamic_backend_address(dest, &blocked_cidrs).is_ok(),
 				"{address} should be allowed"
 			);
 		}

@@ -40,6 +40,7 @@ impl ProxyError {
 			ProxyError::NoHealthyEndpoints
 			| ProxyError::InvalidBackendType
 			| ProxyError::DnsResolution { .. }
+			| ProxyError::DynamicBackendAddressDenied
 			| ProxyError::NoValidBackends
 			| ProxyError::BackendDoesNotExist => ProxyResponseReason::NoHealthyBackend,
 			ProxyError::UpgradeFailed(_, _)
@@ -73,7 +74,6 @@ impl ProxyError {
 			ProxyError::MCP(mcp::Error::Authorization(..)) => ProxyResponseReason::Authorization,
 			ProxyError::MCP(_) => ProxyResponseReason::MCP,
 			ProxyError::AuthorizationFailed
-			| ProxyError::DynamicBackendAddressDenied
 			| ProxyError::SubstrateEgressDenied(_)
 			| ProxyError::SubstrateEgressUpgradeDenied(_)
 			| ProxyError::CsrfValidationFailed => ProxyResponseReason::Authorization,
@@ -201,7 +201,7 @@ pub enum ProxyError {
 	BackendDoesNotExist,
 	#[error("DNS resolution failed for {host}: {reason}")]
 	DnsResolution { host: Strng, reason: anyhow::Error },
-	#[error("dynamic backend resolved to a prohibited address")]
+	#[error("dynamic backend resolved to a loopback or link-local address")]
 	DynamicBackendAddressDenied,
 	#[error("failed to apply filters: {0}")]
 	FilterError(#[from] http::filters::Error),
@@ -576,9 +576,10 @@ impl ProxyError {
 				StatusCode::INTERNAL_SERVER_ERROR
 			},
 			ProxyError::McpAuthenticationFailure(_, _) => StatusCode::UNAUTHORIZED,
-			ProxyError::AuthorizationFailed | ProxyError::DynamicBackendAddressDenied => {
-				StatusCode::FORBIDDEN
-			},
+			ProxyError::AuthorizationFailed => StatusCode::FORBIDDEN,
+			// The fork keeps the pre-v1.8.1 status, access log reason and message for a denied
+			// dynamic backend address, so egress behavior does not change with the upgrade.
+			ProxyError::DynamicBackendAddressDenied => StatusCode::SERVICE_UNAVAILABLE,
 			ProxyError::SubstrateEgressDenied(_) | ProxyError::SubstrateEgressUpgradeDenied(_) => {
 				StatusCode::FORBIDDEN
 			},
@@ -1361,5 +1362,19 @@ mod tests {
 
 		assert_eq!(err.external_message(), "connection refused");
 		assert!(err.to_string().contains("connection refused"));
+	}
+
+	// Named for the CI regression filter, which selects dynamic_backend_guard_covers.
+	#[test]
+	fn dynamic_backend_guard_covers_the_pre_v1_8_1_response() {
+		let err = ProxyError::DynamicBackendAddressDenied;
+		assert_eq!(err.as_reason(), ProxyResponseReason::NoHealthyBackend);
+		assert_eq!(
+			err.to_string(),
+			"dynamic backend resolved to a loopback or link-local address"
+		);
+		assert_eq!(err.external_message(), "backend not allowed");
+		let response = err.into_response_with_grpc(false);
+		assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 	}
 }

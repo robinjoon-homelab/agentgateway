@@ -407,21 +407,14 @@ mod defaults {
 	pub fn h2_keepalive_timeout() -> Duration {
 		Duration::from_secs(5)
 	}
+	/// Loopback and link-local only, as before upstream v1.8.1, so the fork's egress behavior does
+	/// not change with the upgrade. Unspecified addresses are handled by
+	/// client::check_dynamic_backend_address, because the old rule depends on the port.
 	pub fn dynamic_backend_blocked_cidrs() -> Vec<ipnet::IpNet> {
-		[
-			"0.0.0.0/8",
-			"127.0.0.0/8",
-			"169.254.0.0/16",
-			"::/128",
-			"::1/128",
-			"fe80::/10",
-			"fd20:ce::254/128",
-			"fd00:ec2::254/128",
-			"fd00:ec2::23/128",
-		]
-		.into_iter()
-		.map(|cidr| cidr.parse().expect("default CIDR is valid"))
-		.collect()
+		["127.0.0.0/8", "169.254.0.0/16", "::1/128", "fe80::/10"]
+			.into_iter()
+			.map(|cidr| cidr.parse().expect("default CIDR is valid"))
+			.collect()
 	}
 
 	/// Semi-trusted, controller-configured gRPC services that return body mutations do not impose

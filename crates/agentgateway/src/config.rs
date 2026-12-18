@@ -1891,7 +1891,7 @@ config:
 		{
 			let _env = TestEnv::set(&[(DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV, "10.0.0.0/8, fd42::/16")]);
 			let config = parse_config("{}".to_string(), None).expect("config should parse");
-			for ip in ["127.0.0.1", "fd00:ec2::254", "10.1.2.3", "fd42::123"] {
+			for ip in ["127.0.0.1", "fe80::1", "10.1.2.3", "fd42::123"] {
 				let ip = ip.parse::<std::net::IpAddr>().unwrap();
 				assert!(
 					config
