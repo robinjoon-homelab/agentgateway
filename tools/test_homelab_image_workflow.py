@@ -92,6 +92,39 @@ class HomelabImageWorkflowTest(unittest.TestCase):
         self.assertIn("type=docker,name=agentgateway-verify:", self.build)
         self.assertLess(self.build.index("different layers"), self.build.index("tools/verify_headless_image.sh"))
 
+    def test_publish_reads_the_archives_where_they_were_downloaded(self):
+        # Pull requests skip the publish job, so CI never exercises these paths before main.
+        arches = re.findall(r"(?m)^          - arch: (\S+)\n", self.build)
+        self.assertEqual(arches, ["amd64"])
+        loop = re.search(r"(?m)^          for arch in ([^;]+); do\n", self.publish)
+        self.assertIsNotNone(loop)
+        self.assertEqual(loop.group(1).split(), arches)
+
+        save = self.build[self.build.index("- name: Save the verified image"):]
+        self.assertIn("          name: image-${{ matrix.arch }}\n", save)
+        self.assertIn("          path: image.tar\n", save)
+        archive = re.search(r'(?m)^            archive="(.+)"\n', self.publish)
+        self.assertIsNotNone(archive)
+
+        downloads = re.findall(
+            r"(?ms)uses: actions/download-artifact@\S+ # v\S+\n        with:\n(.*?)(?=^      - |\Z)",
+            self.publish)
+        self.assertEqual(len(downloads), len(arches))
+        paths = {}
+        for inputs in downloads:
+            # With `pattern`, a single matching artifact is extracted without its own folder.
+            self.assertNotIn("pattern:", inputs)
+            self.assertNotIn("merge-multiple:", inputs)
+            name = re.search(r"(?m)^          name: (\S+)\n", inputs)
+            path = re.search(r"(?m)^          path: (\S+)\n", inputs)
+            self.assertIsNotNone(name)
+            self.assertIsNotNone(path)
+            paths[name.group(1)] = path.group(1)
+        for arch in arches:
+            self.assertIn(f"image-{arch}", paths)
+            self.assertEqual(archive.group(1).replace("${arch}", arch),
+                             f"{paths[f'image-{arch}']}/image.tar")
+
     def test_publication_waits_for_policy_regression_and_build(self):
         # The build runs beside the regression tests, so publish must need both directly.
         self.regression = job(self.workflow, "regression")

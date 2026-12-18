@@ -196,11 +196,13 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Download the verified images
+      # Download each architecture by name into its own folder. With `pattern`, a run that has a
+      # single matching artifact extracts it straight into `path`, without the per-artifact folder.
+      - name: Download the verified amd64 image
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          pattern: image-*
-          path: images
+          name: image-amd64
+          path: images/image-amd64
       - name: Install the publishing tools
         run: |
           set -euo pipefail
