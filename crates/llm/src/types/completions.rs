@@ -69,7 +69,7 @@ impl Request {
 		self
 			.model
 			.as_deref()
-			.is_some_and(|model| model.starts_with("gpt-"))
+			.is_some_and(|model| model.starts_with("gpt-") || model.contains("openai.gpt-"))
 	}
 }
 
@@ -109,11 +109,132 @@ pub struct Choice {
 #[derive(Default, Debug, Deserialize, Serialize, Clone, PartialEq)]
 pub struct ResponseMessage {
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub content: Option<String>,
+	pub content: Option<ResponseContent>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub role: Option<String>,
 	#[serde(flatten, default)]
 	pub rest: serde_json::Value,
+}
+
+/// A response message's `content`: usually a string, but some OpenAI-compatible providers
+/// (Mistral reasoning models) send an array of typed parts such as `thinking` and `text`.
+/// The parts are kept as received so a passthrough response is forwarded unchanged.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ResponseContent {
+	Text(String),
+	Parts(Vec<serde_json::Value>),
+}
+
+impl From<String> for ResponseContent {
+	fn from(s: String) -> Self {
+		ResponseContent::Text(s)
+	}
+}
+
+impl ResponseContent {
+	/// The visible text: the string itself, or the `text` parts joined.
+	pub fn text(&self) -> String {
+		match self {
+			ResponseContent::Text(s) => s.clone(),
+			ResponseContent::Parts(parts) => parts
+				.iter()
+				.filter(|p| part_type(p) == Some("text"))
+				.filter_map(|p| p.get("text").and_then(serde_json::Value::as_str))
+				.collect(),
+		}
+	}
+
+	/// Replaces the visible text. For parts, the first `text` part carries it and the other
+	/// `text` parts are dropped; non-text parts such as `thinking` are left in place.
+	pub fn set_text(&mut self, text: &str) {
+		match self {
+			ResponseContent::Text(s) => *s = text.to_string(),
+			ResponseContent::Parts(parts) => {
+				let mut replaced = false;
+				parts.retain_mut(|p| {
+					if part_type(p) != Some("text") {
+						return true;
+					}
+					// Masking to "" drops the part instead of leaving `{"text":""}`.
+					let keep = !replaced && !text.is_empty();
+					replaced = true;
+					if keep {
+						p["text"] = serde_json::Value::String(text.to_string());
+					}
+					keep
+				});
+				if !replaced && !text.is_empty() {
+					parts.push(serde_json::json!({"type": "text", "text": text}));
+				}
+			},
+		}
+	}
+
+	/// Visits the answer text and the plaintext reasoning carried in `thinking` parts.
+	fn visit_text_mut(&mut self, f: &mut dyn FnMut(ContentScope, &mut String)) {
+		let parts = match self {
+			ResponseContent::Text(s) => return f(ContentScope::Messages, s),
+			ResponseContent::Parts(parts) => parts,
+		};
+		for part in parts {
+			match part_type(part) {
+				Some("text") => super::visit_json_at(part, &["text"], ContentScope::Messages, f),
+				Some("thinking") => match part.get_mut("thinking") {
+					Some(serde_json::Value::String(s)) => f(ContentScope::Messages, s),
+					Some(serde_json::Value::Array(inner)) => {
+						for p in inner.iter_mut().filter(|p| part_type(p) == Some("text")) {
+							super::visit_json_at(p, &["text"], ContentScope::Messages, f);
+						}
+					},
+					_ => {},
+				},
+				_ => {},
+			}
+		}
+	}
+}
+
+fn part_type(part: &serde_json::Value) -> Option<&str> {
+	part.get("type").and_then(serde_json::Value::as_str)
+}
+
+/// Deserializes a response `content` that may be a string or an array of typed parts into its
+/// visible text. Used by the typed responses that feed format translations: only `text` parts
+/// are kept, since a translated `thinking` block would be replayed as `reasoning_content`,
+/// which providers sending parts (Mistral) reject on the next turn.
+pub(crate) fn deserialize_content_text<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+{
+	#[derive(Deserialize)]
+	#[serde(untagged)]
+	enum Content {
+		Text(String),
+		Parts(Vec<Part>),
+	}
+	#[derive(Deserialize)]
+	#[serde(tag = "type", rename_all = "lowercase")]
+	enum Part {
+		Text {
+			text: String,
+		},
+		#[serde(other)]
+		Other,
+	}
+	Ok(match Option::<Content>::deserialize(d)? {
+		None => None,
+		Some(Content::Text(s)) => Some(s),
+		Some(Content::Parts(parts)) => {
+			let mut text: Option<String> = None;
+			for part in parts {
+				if let Part::Text { text: t } = part {
+					text.get_or_insert_default().push_str(&t);
+				}
+			}
+			text
+		},
+	})
 }
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
@@ -172,6 +293,21 @@ impl Usage {
 	}
 }
 
+impl Response {
+	pub fn response_id(&self) -> Option<Strng> {
+		self.rest.get("id").and_then(|v| v.as_str()).map(strng::new)
+	}
+
+	pub fn finish_reasons(&self) -> Option<Vec<Strng>> {
+		super::finish_reasons(
+			self
+				.choices
+				.iter()
+				.map(|c| c.rest.get("finish_reason").and_then(|v| v.as_str())),
+		)
+	}
+}
+
 impl ResponseType for Response {
 	fn to_llm_response(&self, log_content: crate::LogContentFields) -> LLMResponse {
 		let output_messages = if log_content.tool_calls {
@@ -227,12 +363,15 @@ impl ResponseType for Response {
 			}),
 			service_tier: self.service_tier.as_deref().map(Into::into),
 			provider_model: Some(strng::new(&self.model)),
+			served_model: None,
+			response_id: self.response_id(),
+			finish_reasons: self.finish_reasons(),
 			completion: if log_content.completion {
 				Some(
 					self
 						.choices
 						.iter()
-						.flat_map(|c| c.message.content.clone())
+						.flat_map(|c| c.message.content.as_ref().map(ResponseContent::text))
 						.collect_vec(),
 				)
 			} else {
@@ -250,7 +389,10 @@ impl ResponseType for Response {
 			anyhow::bail!("webhook response message count mismatch");
 		}
 		for (m, wh) in self.choices.iter_mut().zip(choices) {
-			m.message.content = Some(wh.message.content.to_string());
+			m.message
+				.content
+				.get_or_insert_with(|| ResponseContent::Text(String::new()))
+				.set_text(&wh.message.content);
 		}
 		Ok(())
 	}
@@ -261,7 +403,13 @@ impl ResponseType for Response {
 			.iter()
 			.map(|c| {
 				let role = c.message.role.clone().unwrap_or_default().into();
-				let content = c.message.content.clone().unwrap_or_default().into();
+				let content = c
+					.message
+					.content
+					.as_ref()
+					.map(ResponseContent::text)
+					.unwrap_or_default()
+					.into();
 				ResponseChoice {
 					message: Message { role, content },
 				}
@@ -278,8 +426,8 @@ impl ResponseType for Response {
 			visit_reasoning_text(&mut c.message.rest, f);
 			let mut plain = |scope: ContentScope, text: &mut String| f(scope.into(), text);
 			let f = &mut plain;
-			if let Some(text) = &mut c.message.content {
-				f(ContentScope::Messages, text);
+			if let Some(content) = &mut c.message.content {
+				content.visit_text_mut(f);
 			}
 			super::visit_json_at(&mut c.message.rest, &["refusal"], ContentScope::Messages, f);
 			super::visit_json_at(
@@ -452,7 +600,6 @@ impl super::RequestType for Request {
 			input_format: InputFormat::Completions,
 			cache_convention: crate::CacheTokenConvention::pending(),
 			request_model: model,
-			original_model: None,
 			provider,
 			streaming: self.stream.unwrap_or_default(),
 			params: LLMRequestParams {
@@ -477,8 +624,7 @@ impl super::RequestType for Request {
 					typed::ReasoningEffort::Max => crate::ReasoningEffort::Max,
 				}),
 			},
-			prompt: Default::default(),
-			provider_state: None,
+			..Default::default()
 		};
 		Ok(llm)
 	}
@@ -577,15 +723,16 @@ impl super::RequestType for Request {
 		self.messages = messages.into_iter().map(convert_message).collect();
 	}
 
-	fn visit_text_mut(&mut self, f: &mut dyn FnMut(ContentScope, &mut String)) {
-		for msg in &mut self.messages {
+	fn visit_text_mut(&mut self, f: &mut dyn FnMut(super::RequestText, &mut String)) {
+		for (index, msg) in self.messages.iter_mut().enumerate() {
 			let scope = match msg.role.as_str() {
 				"tool" | "function" => ContentScope::ToolOutput,
 				"system" | "developer" => ContentScope::SystemPrompt,
 				_ => ContentScope::Messages,
 			};
+			let content = super::RequestText::in_message(scope, index);
 			match &mut msg.content {
-				Some(Content::Text(text)) => f(scope, text),
+				Some(Content::Text(text)) => f(content, text),
 				Some(Content::Array(parts)) => {
 					super::scan_text_runs(
 						parts,
@@ -593,23 +740,34 @@ impl super::RequestType for Request {
 						|p| p.text.as_mut(),
 						|p| Some(&mut p.rest),
 						PRESERVED_REST_KEYS,
-						&mut |text| f(scope, text),
+						&mut |text| f(content, text),
 					);
 				},
 				None => {},
 			}
 
+			let mut tool_text = |scope: ContentScope, text: &mut String| f(scope.into(), text);
 			// in completions API, tool call args are json-in-json
 			// avoiding parsing means a mask can potentially break the json
 			for call in msg.tool_calls.iter_mut().flatten() {
-				super::visit_json_at(call, &["function", "arguments"], ContentScope::ToolInput, f);
-				super::visit_json_at(call, &["custom", "input"], ContentScope::ToolInput, f);
+				super::visit_json_at(
+					call,
+					&["function", "arguments"],
+					ContentScope::ToolInput,
+					&mut tool_text,
+				);
+				super::visit_json_at(
+					call,
+					&["custom", "input"],
+					ContentScope::ToolInput,
+					&mut tool_text,
+				);
 			}
 			super::visit_json_at(
 				&mut msg.rest,
 				&["function_call", "arguments"],
 				ContentScope::ToolInput,
-				f,
+				&mut tool_text,
 			);
 		}
 	}
@@ -681,6 +839,7 @@ pub mod typed {
 
 	use std::collections::HashMap;
 
+	use agent_core::strng::Strng;
 	use async_openai::types::chat::{ChatChoiceLogprobs, ChatCompletionResponseMessageAudio};
 	#[allow(deprecated)]
 	#[allow(deprecated_in_future)]
@@ -695,6 +854,7 @@ pub mod typed {
 		ChatCompletionRequestDeveloperMessageContent as RequestDeveloperMessageContent,
 		ChatCompletionRequestDeveloperMessageContentPart as RequestDeveloperMessageContentPart,
 		ChatCompletionRequestFunctionMessage as RequestFunctionMessage,
+		ChatCompletionRequestMessageContentPartFile as RequestMessageContentPartFile,
 		ChatCompletionRequestMessageContentPartImage as RequestMessageContentPartImage,
 		ChatCompletionRequestMessageContentPartText as RequestMessageContentPartText,
 		ChatCompletionRequestSystemMessage as RequestSystemMessage,
@@ -708,11 +868,11 @@ pub mod typed {
 		ChatCompletionRequestUserMessageContentPart as RequestUserMessageContentPart,
 		ChatCompletionStreamOptions as StreamOptions, ChatCompletionTool as FunctionTool,
 		ChatCompletionToolChoiceOption as ToolChoiceOption, ChatCompletionToolChoiceOption,
-		ChatCompletionTools as Tool, FinishReason, FunctionCall, FunctionCallStream, FunctionName,
-		FunctionObject, FunctionType, ImageUrl, PredictionContent, PromptCacheBreakpointParam,
-		PromptCacheBreakpointParamMode, ReasoningEffort, ResponseFormat, ResponseFormatJsonSchema,
-		ResponseModalities as ChatCompletionModalities, Role, StopConfiguration as Stop,
-		ToolChoiceOptions, WebSearchOptions,
+		ChatCompletionTools as Tool, FileObject, FinishReason, FunctionCall, FunctionCallStream,
+		FunctionName, FunctionObject, FunctionType, ImageUrl, PredictionContent,
+		PromptCacheBreakpointParam, PromptCacheBreakpointParamMode, ReasoningEffort, ResponseFormat,
+		ResponseFormatJsonSchema, ResponseModalities as ChatCompletionModalities, Role,
+		StopConfiguration as Stop, ToolChoiceOptions, WebSearchOptions,
 	};
 	use serde::{Deserialize, Serialize};
 
@@ -837,6 +997,16 @@ pub mod typed {
 		pub usage: Option<Usage>,
 	}
 
+	impl Response {
+		pub fn finish_reasons(&self) -> Option<Vec<Strng>> {
+			crate::types::finish_reasons(self.choices.iter().map(|c| {
+				c.finish_reason
+					.as_ref()
+					.and_then(crate::types::serialize_str)
+			}))
+		}
+	}
+
 	#[derive(Default, Debug, Deserialize, Clone, Serialize)]
 	pub struct UsageCompletionDetails {
 		pub reasoning_tokens: Option<u64>,
@@ -922,6 +1092,7 @@ pub mod typed {
 		#[serde(default)]
 		pub created: u32,
 		/// The model to generate the completion.
+		#[serde(default)]
 		pub model: String,
 		/// The service tier used for processing the request. This field is only included if the `service_tier` parameter is specified in the request.
 		pub service_tier: Option<String>,
@@ -988,6 +1159,7 @@ pub mod typed {
 	#[derive(Default, Debug, Deserialize, Serialize, Clone, PartialEq)]
 	pub struct StreamResponseDelta {
 		/// The contents of the chunk message.
+		#[serde(default, deserialize_with = "super::deserialize_content_text")]
 		pub content: Option<String>,
 		/// Deprecated and replaced by `tool_calls`. The name and arguments of a function that should be called, as generated by the model.
 		#[deprecated]
@@ -1048,7 +1220,11 @@ pub mod typed {
 	#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 	pub struct ResponseMessage {
 		/// The contents of the message.
-		#[serde(skip_serializing_if = "Option::is_none")]
+		#[serde(
+			default,
+			deserialize_with = "super::deserialize_content_text",
+			skip_serializing_if = "Option::is_none"
+		)]
 		pub content: Option<String>,
 		/// The refusal message generated by the model.
 		#[serde(skip_serializing_if = "Option::is_none")]
@@ -1301,6 +1477,15 @@ pub mod typed {
 		pub thinking_budget_tokens: Option<u64>,
 	}
 
+	/// A Chat Completions stream event: a chunk, or OpenAI's mid-stream error.
+	#[derive(Serialize)]
+	#[serde(untagged)]
+	#[allow(clippy::large_enum_variant)]
+	pub enum ChatStreamEvent {
+		Chunk(StreamResponse),
+		Error(async_openai::error::WrappedError),
+	}
+
 	#[derive(Debug, Deserialize, Serialize)]
 	pub struct ChatCompletionErrorResponse {
 		pub event_id: Option<String>,
@@ -1318,31 +1503,6 @@ pub mod typed {
 		pub code: Option<serde_json::Value>,
 		#[serde(skip_serializing_if = "Option::is_none")]
 		pub event_id: Option<String>,
-	}
-
-	/// Google's OpenAI-compatible shim (Gemini API and Vertex AI) return errors
-	/// following the standard Google Cloud error model, but consistently wrap
-	/// them in a JSON array when returned from the Vertex AI shim.
-	///
-	/// For the official Google Cloud error model, see:
-	/// https://cloud.google.com/apis/design/errors#http_mapping
-	///
-	/// For the observed non-standard array-wrapping behavior in the OpenAI shim, see:
-	/// https://github.com/openai/openai-node/issues/1734
-	#[derive(Debug, Deserialize, Serialize)]
-	pub struct GoogleErrorResponse {
-		pub error: GoogleError,
-	}
-
-	#[derive(Debug, Deserialize, Serialize)]
-	pub struct GoogleError {
-		/// The numeric error code (e.g. 400).
-		pub code: i32,
-		/// The human-readable error message.
-		pub message: String,
-		/// The programmatic error status (e.g. "INVALID_ARGUMENT", "RESOURCE_EXHAUSTED").
-		#[serde(default)]
-		pub status: Option<String>,
 	}
 
 	#[allow(dead_code)]
@@ -1388,6 +1548,59 @@ pub mod typed {
 				Some(Stop::StringArray(s)) => s.clone(),
 				_ => vec![],
 			}
+		}
+
+		pub fn replace_original_image_detail_with_high(&mut self) {
+			use async_openai::types::chat::ImageDetail;
+
+			for message in &mut self.messages {
+				let RequestMessage::User(RequestUserMessage {
+					content: RequestUserMessageContent::Array(parts),
+					..
+				}) = message
+				else {
+					continue;
+				};
+				for part in parts {
+					if let RequestUserMessageContentPart::ImageUrl(image) = part
+						&& image.image_url.detail == Some(ImageDetail::Original)
+					{
+						image.image_url.detail = Some(ImageDetail::High);
+					}
+				}
+			}
+		}
+
+		pub fn send_files_as_image_urls(&mut self) -> Result<(), crate::AIError> {
+			for message in &mut self.messages {
+				let RequestMessage::User(RequestUserMessage {
+					content: RequestUserMessageContent::Array(parts),
+					..
+				}) = message
+				else {
+					continue;
+				};
+				for part in parts {
+					let RequestUserMessageContentPart::File(file) = part else {
+						continue;
+					};
+					let url = file
+						.file
+						.file_data
+						.take()
+						.filter(|data| data.starts_with("data:"))
+						.ok_or_else(|| {
+							crate::AIError::UnsupportedConversion(agent_core::strng::literal!(
+								"this provider reads files only from a data URL in file_data"
+							))
+						})?;
+					*part = RequestUserMessageContentPart::ImageUrl(RequestMessageContentPartImage {
+						image_url: ImageUrl { url, detail: None },
+						prompt_cache_breakpoint: file.prompt_cache_breakpoint.take(),
+					});
+				}
+			}
+			Ok(())
 		}
 
 		/// Remove `extra_content` (Gemini thought signatures) from replayed tool calls,
@@ -1600,5 +1813,78 @@ mod tests {
 		});
 
 		assert!(llm_response.output_messages.is_none());
+	}
+
+	fn mistral_parts() -> serde_json::Value {
+		serde_json::json!([
+			{"type": "thinking", "thinking": [{"type": "text", "text": "plan"}], "closed": true},
+			{"type": "text", "text": "Hello"},
+			{"type": "text", "text": " world"}
+		])
+	}
+
+	#[test]
+	fn response_content_parts_round_trip_unchanged() {
+		for content in [serde_json::json!("hello"), mistral_parts()] {
+			let body = serde_json::json!({"role": "assistant", "index": 0, "content": content});
+			let msg: ResponseMessage = serde_json::from_value(body.clone()).unwrap();
+			assert_eq!(serde_json::to_value(&msg).unwrap(), body);
+		}
+	}
+
+	#[test]
+	fn response_content_parts_text_and_masking() {
+		let mut content: ResponseContent = serde_json::from_value(mistral_parts()).unwrap();
+		assert_eq!(content.text(), "Hello world");
+
+		let mut seen = Vec::new();
+		content.visit_text_mut(&mut |_, t| seen.push(t.clone()));
+		assert_eq!(seen, ["plan", "Hello", " world"]);
+
+		content.set_text("MASKED");
+		assert_eq!(
+			serde_json::to_value(&content).unwrap(),
+			serde_json::json!([
+				{"type": "thinking", "thinking": [{"type": "text", "text": "plan"}], "closed": true},
+				{"type": "text", "text": "MASKED"}
+			])
+		);
+		content.set_text("");
+		assert_eq!(content.text(), "");
+		assert_eq!(
+			serde_json::to_value(&content)
+				.unwrap()
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+	}
+
+	#[test]
+	fn typed_responses_keep_only_text_parts() {
+		let cases = [
+			(serde_json::json!("hello"), Some("hello")),
+			(serde_json::Value::Null, None),
+			(mistral_parts(), Some("Hello world")),
+			(
+				serde_json::json!([{"type": "thinking", "thinking": [{"type": "text", "text": "plan"}]}]),
+				None,
+			),
+		];
+		for (content, text) in cases {
+			let msg: typed::ResponseMessage = serde_json::from_value(
+				serde_json::json!({"role": "assistant", "content": content.clone()}),
+			)
+			.unwrap();
+			assert_eq!(msg.content.as_deref(), text, "{content}");
+			assert_eq!(msg.reasoning_content, None, "{content}");
+
+			let delta: typed::StreamResponseDelta =
+				serde_json::from_value(serde_json::json!({"content": content.clone()})).unwrap();
+			assert_eq!(delta.content.as_deref(), text, "{content}");
+		}
+		let delta: typed::StreamResponseDelta = serde_json::from_value(serde_json::json!({})).unwrap();
+		assert_eq!(delta.content, None);
 	}
 }

@@ -15,6 +15,7 @@ import {
 	type ConfigResourceValue,
 	deleteConfigResource,
 	listConfigResources,
+	listConfigResourcesByKind,
 	type PolicyResourceKind,
 	putConfigResources,
 	updateConfigResource
@@ -60,6 +61,13 @@ export function useHybridFileWriteOverrideKeys() {
 	return active;
 }
 
+/** Skips in-flight saves: a reset stops observing them, so a failure would never be shown. */
+export function resetFinishedSaves(...saves: { isPending: boolean; reset: () => void }[]) {
+	for (const save of saves) {
+		if (!save.isPending) save.reset();
+	}
+}
+
 export function useRawGatewayConfig(options?: { enabled?: boolean }) {
 	return useQuery({
 		queryKey: ['config'],
@@ -99,6 +107,21 @@ export function useConfigResources(options?: { enabled?: boolean }) {
 	return useQuery({
 		queryKey: ['configResources'],
 		queryFn: listConfigResources,
+		select: data => ({
+			resources: data.resources.filter(resource => resource.source === 'database')
+		}),
+		enabled: options?.enabled ?? true,
+		retry: false
+	});
+}
+
+export function useConfigResourcesByKind<K extends ConfigResourceKind>(
+	kind: K,
+	options?: { enabled?: boolean }
+) {
+	return useQuery({
+		queryKey: ['configResources', kind],
+		queryFn: () => listConfigResourcesByKind(kind),
 		enabled: options?.enabled ?? true,
 		retry: false
 	});

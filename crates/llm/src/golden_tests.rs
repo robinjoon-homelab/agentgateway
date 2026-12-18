@@ -43,6 +43,7 @@ const BEDROCK_COHERE_V4: &str = "bedrock-cohere-v4";
 const BEDROCK_NOVA: &str = "bedrock-nova";
 const BEDROCK_PROMPT_CACHING: &str = "bedrock-prompt-caching";
 const COHERE: &str = "cohere";
+const COPILOT: &str = "copilot";
 const VERTEX_GEMINI: &str = "vertex-gemini";
 const GEMINI_NATIVE: &str = "gemini-native";
 const RESPONSES: &str = "responses";
@@ -231,6 +232,8 @@ mod requests {
 		("stop_sequences", &[COMPLETIONS, RESPONSES]),
 		("tool_result_empty", &[COMPLETIONS, RESPONSES]),
 		("tool_result_image", &[COMPLETIONS, RESPONSES]),
+		("document", &[ANTHROPIC, RESPONSES]),
+		("document_unsupported_source", &[RESPONSES]),
 	];
 	const RESPONSES_REQUESTS: &[(&str, &[&str])] = &[
 		("namespace-tools", &[BEDROCK, GEMINI]),
@@ -241,7 +244,8 @@ mod requests {
 		("codex-assistant-history", &[BEDROCK, GEMINI]),
 		("parallel-tool-call", &[BEDROCK, GEMINI]),
 		("structured-output", &[BEDROCK]),
-		("input-media", &[BEDROCK]),
+		("input-media", &[BEDROCK, COMPLETIONS]),
+		("input-images", &[COMPLETIONS]),
 		("cache_control", &[BEDROCK, GEMINI]),
 		("cache_control_tool_outputs", &[BEDROCK]),
 	];
@@ -252,10 +256,17 @@ mod requests {
 	const EMBEDDINGS_REQUESTS: &[(&str, &[&str])] = &[
 		(
 			"basic",
-			&[OPENAI, BEDROCK_TITAN, BEDROCK_COHERE, BEDROCK_NOVA, VERTEX],
+			&[
+				OPENAI,
+				COPILOT,
+				BEDROCK_TITAN,
+				BEDROCK_COHERE,
+				BEDROCK_NOVA,
+				VERTEX,
+			],
 		),
 		("cohere-v4", &[BEDROCK_COHERE]),
-		("array", &[OPENAI, BEDROCK_COHERE, VERTEX]),
+		("array", &[OPENAI, COPILOT, BEDROCK_COHERE, VERTEX]),
 		("full", &[VERTEX]),
 		("embed-content", &[VERTEX]),
 	];
@@ -320,7 +331,7 @@ mod requests {
 						|i: &mut types::completions::Request| {
 							let mut resolved = i.clone();
 							resolved.model = Some("gemini-2.5-pro".into());
-							conversion::vertex_gemini::from_completions::translate(&resolved, true)
+							conversion::vertex_gemini::from_completions::translate(&resolved)
 						},
 					),
 					other => panic!("unsupported provider in COMPLETION_REQUESTS: {other}"),
@@ -452,7 +463,7 @@ mod requests {
 						conversion::bedrock::from_responses::translate(i, &bedrock, None, None, None)
 							.map(|r| r.body)
 					}),
-					GEMINI => test_request(GEMINI, &path, |i| {
+					provider @ (COMPLETIONS | GEMINI) => test_request(provider, &path, |i| {
 						conversion::openai_compat::from_responses::translate(i)
 					}),
 					other => panic!("unsupported provider in RESPONSES_REQUESTS: {other}"),
@@ -478,6 +489,9 @@ mod requests {
 				match *provider {
 					OPENAI => test_request(OPENAI, &path, |i: &mut types::embeddings::Request| {
 						serde_json::to_vec(i).map_err(AIError::RequestMarshal)
+					}),
+					COPILOT => test_request(COPILOT, &path, |i: &mut types::embeddings::Request| {
+						conversion::copilot::from_embeddings::translate(i)
 					}),
 					BEDROCK_TITAN => test_request(
 						BEDROCK_TITAN,
@@ -563,7 +577,21 @@ mod requests {
 			test_request(SYSTEMONE, &path, |i: &mut types::decisions::Request| {
 				conversion::systemone::from_decisions::translate(i).map(|(body, _)| body)
 			});
+			test_request(GEMINI, &path, |i: &mut types::decisions::Request| {
+				conversion::gemini::from_decisions::translate(i).map(|(body, _)| body)
+			});
 		}
+	}
+
+	#[test]
+	fn gemini_decisions_typed_values() {
+		test_request(
+			GEMINI,
+			"requests/decisions/typed_values.json",
+			|i: &mut types::decisions::Request| {
+				conversion::gemini::from_decisions::translate(i).map(|(body, _)| body)
+			},
+		);
 	}
 
 	#[test]
@@ -575,6 +603,9 @@ mod requests {
 			});
 			test_request(OPENAI, &path, |i: &mut types::systemone::Request| {
 				conversion::systemone::from_systemone::translate(i).map(|(body, _)| body)
+			});
+			test_request(GEMINI, &path, |i: &mut types::systemone::Request| {
+				conversion::gemini::from_systemone::translate(i).map(|(body, _)| body)
 			});
 		}
 	}
@@ -865,16 +896,11 @@ mod responses {
 			.unwrap_or_else(|e| panic!("{relative_path}: failed to read streaming input file: {e}"));
 		let info = Arc::new(Mutex::new(LLMInfo::new(
 			LLMRequest {
-				input_tokens: None,
 				input_format: InputFormat::Detect(None),
 				cache_convention: CacheTokenConvention::pending(),
 				request_model: strng::literal!("input-model"),
-				original_model: None,
-				provider: Default::default(),
 				streaming: true,
-				params: Default::default(),
-				prompt: None,
-				provider_state: None,
+				..Default::default()
 			},
 			LLMResponse::default(),
 		)));
@@ -994,6 +1020,7 @@ mod responses {
 			&[COMPLETIONS_TO_COMPLETIONS, COMPLETIONS_TO_MESSAGES],
 		),
 		("openrouter_reasoning", ALL_COMPLETIONS),
+		("mistral_reasoning", ALL_COMPLETIONS),
 		(
 			"reasoning",
 			&[COMPLETIONS_TO_COMPLETIONS, COMPLETIONS_TO_MESSAGES],
@@ -1057,6 +1084,8 @@ mod responses {
 			BEDROCK_COHERE_V4,
 		),
 		("response/bedrock-nova/embeddings.json", BEDROCK_NOVA),
+		("response/copilot/embeddings.json", COPILOT),
+		("response/openai/gemini-embeddings.json", COPILOT),
 		("response/vertex/embeddings.json", VERTEX),
 		("response/vertex/embed-content.json", VERTEX_EMBED_CONTENT),
 		("response/openai/embeddings.json", OPENAI),
@@ -1073,6 +1102,10 @@ mod responses {
 		("response/detect/bedrock-invoke.bin", BEDROCK_TO_DETECT),
 		(
 			"response/detect/bedrock-invoke-anthropic.bin",
+			BEDROCK_TO_DETECT,
+		),
+		(
+			"response/detect/bedrock-invoke-openai.bin",
 			BEDROCK_TO_DETECT,
 		),
 		("response/detect/bedrock-basic.bin", BEDROCK_TO_DETECT),
@@ -1110,10 +1143,15 @@ mod responses {
 			"stream_tool_empty_args",
 			&[MESSAGES_TO_MESSAGES, MESSAGES_TO_COMPLETIONS],
 		),
+		(
+			"stream_error",
+			&[MESSAGES_TO_MESSAGES, MESSAGES_TO_COMPLETIONS],
+		),
 	];
 	const COMPLETIONS_STREAM_RESPONSES: &[(&str, &[&str])] = &[
 		("stream-content_filter", &[COMPLETIONS_TO_MESSAGES]),
 		("stream", ALL_COMPLETIONS),
+		("stream_mistral_reasoning", ALL_COMPLETIONS),
 		(
 			"stream_tool_empty_content",
 			&[COMPLETIONS_TO_MESSAGES, COMPLETIONS_TO_RESPONSES],
@@ -1437,6 +1475,9 @@ mod responses {
 				VERTEX_EMBED_CONTENT => test_response(provider, path, |i| {
 					conversion::vertex::from_embeddings::translate_response(&i, &vertex, "gemini-embedding-2")
 				}),
+				COPILOT => test_response(provider, path, |i| {
+					conversion::copilot::from_embeddings::translate_response(&i, "text-embedding-3-small")
+				}),
 				OPENAI => test_response(provider, path, |i| {
 					serde_json::from_slice::<types::embeddings::Response>(&i)
 						.map(|e| Box::new(e) as Box<dyn ResponseType>)
@@ -1478,6 +1519,12 @@ mod responses {
 		let req: types::decisions::Request =
 			serde_json::from_slice(&fs::read(fixture_path("requests/decisions/full.json")).unwrap())
 				.unwrap();
+		let (_, state) = conversion::gemini::from_decisions::translate(&req).unwrap();
+		test_response(OPENAI, "response/gemini/decisions.json", |i| {
+			parse(&conversion::gemini::from_decisions::translate_response(
+				&i, &state,
+			)?)
+		});
 		let (_, state) = conversion::systemone::from_decisions::translate(&req).unwrap();
 		test_response(SYSTEMONE, "response/systemone/decisions.json", |i| {
 			parse(&conversion::systemone::from_decisions::translate_response(
@@ -1491,6 +1538,13 @@ mod responses {
 		let req: types::systemone::Request =
 			serde_json::from_slice(&fs::read(fixture_path("requests/systemone/full.json")).unwrap())
 				.unwrap();
+		let (_, state) = conversion::gemini::from_systemone::translate(&req).unwrap();
+		test_response(SYSTEMONE, "response/gemini/systemone.json", |i| {
+			let body = conversion::gemini::from_systemone::translate_response(&i, &state)?;
+			serde_json::from_slice::<types::systemone::Response>(&body)
+				.map(|r| Box::new(r) as Box<dyn ResponseType>)
+				.map_err(AIError::ResponseParsing)
+		});
 		let (_, state) = conversion::systemone::from_systemone::translate(&req).unwrap();
 		for path in [
 			"response/openai/systemone.json",
@@ -1503,6 +1557,21 @@ mod responses {
 					.map_err(AIError::ResponseParsing)
 			});
 		}
+	}
+
+	#[test]
+	fn gemini_decisions_typed_values() {
+		let req = serde_json::from_slice(
+			&fs::read(fixture_path("requests/decisions/typed_values.json")).unwrap(),
+		)
+		.unwrap();
+		let (_, state) = conversion::gemini::from_decisions::translate(&req).unwrap();
+		test_response(OPENAI, "response/gemini/typed_values.json", |i| {
+			let body = conversion::gemini::from_decisions::translate_response(&i, &state)?;
+			serde_json::from_slice::<types::decisions::Response>(&body)
+				.map(|r| Box::new(r) as Box<dyn ResponseType>)
+				.map_err(AIError::ResponseParsing)
+		});
 	}
 
 	#[test]
@@ -1870,16 +1939,11 @@ data: {"type":"message_stop"}
 			.expect("failed to read streaming input file");
 		let info = Arc::new(Mutex::new(LLMInfo::new(
 			LLMRequest {
-				input_tokens: None,
 				input_format: InputFormat::Detect(None),
 				cache_convention: CacheTokenConvention::pending(),
 				request_model: strng::literal!("input-model"),
-				original_model: None,
-				provider: Default::default(),
 				streaming: true,
-				params: Default::default(),
-				prompt: None,
-				provider_state: None,
+				..Default::default()
 			},
 			LLMResponse::default(),
 		)));
@@ -1906,16 +1970,11 @@ data: {"type":"message_stop"}
 			.expect("failed to read streaming input file");
 		let info = Arc::new(Mutex::new(LLMInfo::new(
 			LLMRequest {
-				input_tokens: None,
 				input_format: InputFormat::Detect(None),
 				cache_convention: CacheTokenConvention::pending(),
 				request_model: strng::literal!("input-model"),
-				original_model: None,
-				provider: Default::default(),
 				streaming: true,
-				params: Default::default(),
-				prompt: None,
-				provider_state: None,
+				..Default::default()
 			},
 			LLMResponse::default(),
 		)));
@@ -2112,5 +2171,66 @@ mod response_guardrails {
 		test_scopes::<types::messages::Response>("response/anthropic/guardrails.json");
 		test_scopes::<types::gemini::Response>("response/vertex-gemini/guardrails.json");
 		test_scopes::<types::responses::Response>("response/responses/guardrails.json");
+	}
+}
+
+/// The visitor must line up with `get_messages()`, which defines a webhook's message indexes.
+mod request_text {
+	use super::*;
+
+	fn check<R: RequestType + DeserializeOwned>(dir: &str) {
+		for entry in fs::read_dir(fixture_path(dir)).expect("failed to read fixtures") {
+			let path = entry.expect("failed to read entry").path();
+			if path.extension().is_none_or(|ext| ext != "json") {
+				continue;
+			}
+			let input = fs::read_to_string(&path).expect("failed to read fixture");
+			let Ok(mut request) = serde_json::from_str::<R>(&input) else {
+				continue;
+			};
+			let sent = request.get_messages();
+			let before = serde_json::to_string(&request.to_value().unwrap()).unwrap();
+
+			let mut joined = vec![String::new(); sent.len()];
+			request.visit_text_mut(&mut |content, text| {
+				if let Some(message) = content.get_messages_idx {
+					let out = joined
+						.get_mut(message)
+						.unwrap_or_else(|| panic!("{path:?}: message {message} out of range"));
+					out.push(' ');
+					out.push_str(text);
+				}
+			});
+
+			for (index, (message, text)) in sent.iter().zip(&joined).enumerate() {
+				// text a guard may not edit (signed or thought parts) is in the message but not visited
+				if !text
+					.split_whitespace()
+					.eq(message.content.split_whitespace())
+				{
+					assert!(
+						has_uneditable_text(&input),
+						"{path:?}: message {index} is {:?} but visited {text:?}",
+						message.content
+					);
+				}
+			}
+			let after = serde_json::to_string(&request.to_value().unwrap()).unwrap();
+			assert_eq!(before, after, "{path:?}: visiting changed the request");
+		}
+	}
+
+	fn has_uneditable_text(input: &str) -> bool {
+		["\"thought\"", "\"thoughtSignature\"", "\"signature\""]
+			.iter()
+			.any(|key| input.contains(key))
+	}
+
+	#[test]
+	fn lines_up_with_get_messages() {
+		check::<types::completions::Request>("requests/completions");
+		check::<types::messages::Request>("requests/messages");
+		check::<types::responses::Request>("requests/responses");
+		check::<types::gemini::Request>("requests/gemini");
 	}
 }

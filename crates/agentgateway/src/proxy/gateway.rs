@@ -83,10 +83,25 @@ impl HboneAddress {
 		}
 	}
 
-	pub fn socket_addr(&self) -> Option<SocketAddr> {
+	pub fn gateway_socket_addr(
+		&self,
+		stores: &crate::store::DiscoveryStore,
+		ext: &Extension,
+	) -> anyhow::Result<SocketAddr> {
 		match self {
-			HboneAddress::SocketAddr(addr) => Some(*addr),
-			HboneAddress::SvcHostname(_, _) => None,
+			HboneAddress::SocketAddr(addr) => Ok(*addr),
+			HboneAddress::SvcHostname(hostname, port) => {
+				let Some(svc) = find_service_by_hostname(stores, hostname) else {
+					anyhow::bail!("no service found for hostname {hostname}");
+				};
+				let Some(target_port) = svc.ports.get(port).copied().filter(|p| *p != 0) else {
+					anyhow::bail!("service {hostname} has no numeric target port for port {port}");
+				};
+				let Some(tcp) = ext.get::<TCPConnectionInfo>() else {
+					anyhow::bail!("no local address for connection to {hostname}");
+				};
+				Ok(SocketAddr::new(tcp.local_addr.ip(), target_port))
+			},
 		}
 	}
 }
@@ -795,12 +810,7 @@ impl Gateway {
 							.await
 						{
 							Ok(identity) => Some(identity),
-							Err(error) => {
-								return Ok(match error {
-									crate::proxy::ProxyResponse::Error(error) => error.into_response_with_grpc(false),
-									crate::proxy::ProxyResponse::DirectResponse(response) => *response,
-								});
-							},
+							Err(error) => return Ok(error.into_response_with_grpc(false)),
 						}
 					} else {
 						None
@@ -871,7 +881,10 @@ impl Gateway {
 			.ext::<TCPConnectionInfo>()
 			.expect("tcp info must be set");
 		let tls = stream.ext::<TLSConnectionInfo>();
-		let transport_protocol = if tls.is_some() {
+		let transport_protocol = if selected_listener
+			.as_ref()
+			.is_some_and(|l| l.protocol.is_https())
+		{
 			TransportProtocol::https
 		} else {
 			TransportProtocol::http
@@ -1674,12 +1687,9 @@ impl Gateway {
 		let address = HboneAddress::try_from(uri)
 			.map_err(|_| InboundError(anyhow::anyhow!("bad request"), StatusCode::BAD_REQUEST))
 			.and_then(|hbone_addr| {
-				let socket_addr = hbone_addr.socket_addr().ok_or_else(|| {
-					InboundError(
-						anyhow::anyhow!("hostname resolution not supported"),
-						StatusCode::BAD_REQUEST,
-					)
-				})?;
+				let socket_addr = hbone_addr
+					.gateway_socket_addr(&pi.stores.read_discovery(), &ext)
+					.map_err(|e| InboundError(e, StatusCode::BAD_REQUEST))?;
 				Ok((hbone_addr, socket_addr))
 			});
 		let (hbone_addr, socket_addr) = match address {
@@ -1822,6 +1832,7 @@ pub fn auto_server(c: Option<&frontend::HTTP>) -> auto::Builder<::hyper_util::rt
 		http2_keepalive_timeout,
 		max_connection_duration: _, // Not handled here
 		max_concurrent_requests: _, // Not handled here
+		normalize: _,               // Not handled here
 	} = c.unwrap_or(&def);
 
 	if let Some(m) = http1_max_headers {
