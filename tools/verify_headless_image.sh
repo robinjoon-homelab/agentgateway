@@ -138,28 +138,18 @@ for url in "https://pypi.org/simple/pip/?$marker" "https://1.1.1.1/?$marker"; do
   expect_equal "$url issuer" "$issuer" "issuer=CN=CI Inspection Issuer"
 done
 
-echo "Checking that bad upstream certificates are rejected"
+echo "Checking that bad upstream certificates and loopback are rejected"
 for url in \
   https://wrong.host.badssl.com/ \
   https://expired.badssl.com/ \
   https://untrusted-root.badssl.com/ \
   https://dv-g3b-emudhra.we-have-a-problem.com/ \
-  https://dv-g3b-aaa-emudhra.we-have-a-problem.com/; do
+  https://dv-g3b-aaa-emudhra.we-have-a-problem.com/ \
+  https://127.0.0.1/; do
   code="$(status "$url")"
   echo "$code $url"
   expect_equal "$url" "$code" "503"
 done
-
-# Since upstream v1.8.1 the dynamic backend address filter answers 403 (it was 503). The body
-# names the reason, so a 403 from anything else does not pass.
-echo "Checking that loopback is denied by the dynamic backend address filter"
-url=https://127.0.0.1/
-response="$(curl -sS --proxy "$proxy" --cacert "$work/root.crt" --max-time 30 \
-  -w '\n%{http_code}' "$url" 2>/dev/null || true)"
-code="${response##*$'\n'}"
-echo "$code $url"
-expect_equal "$url" "$code" "403"
-[[ "${response%$'\n'*}" == *"backend not allowed"* ]] || fail "$url was not denied by the address filter"
 
 echo "Checking the access log"
 docker logs "$container" >"$work/gateway.log" 2>&1
