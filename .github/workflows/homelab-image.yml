@@ -51,7 +51,7 @@ env:
   REGISTRY_HOST: registry.homelab.robinjoon.xyz
   IMAGE_NAME: apps/agentgateway
   IMAGE_TAG: sha-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}
-  BASE_VERSION: 1.7.0-homelab
+  BASE_VERSION: 1.8.1-homelab
   # The harness revision whose gateway configuration and CA bundle the image is verified
   # against. Pinned so that a harness change cannot silently change this check.
   HARNESS_CONFIG_REVISION: 1007fa9286e75a5b4f2e5291382a4e9a0eb51546

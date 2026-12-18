@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the headless agentgateway binary for amd64 or arm64 from the locked dependency
 # set, natively or as a cross-compile, and checks that the requested version metadata
-# made it into the result. Used by Dockerfile.headless and usable in any Rust 1.99
+# made it into the result. Used by Dockerfile.headless and usable in any Rust 1.100
 # Debian trixie environment that has the matching cross compiler.
 #
 # Usage: VERSION=<version> GIT_REVISION=<sha> [PROFILE=quick-release] \
