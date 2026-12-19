@@ -92,12 +92,19 @@ EXT
 openssl x509 -req -in "$work/issuer.csr" -CA "$work/root.crt" -CAkey "$work/root.key" -sha384 -days 2 \
   -extfile "$work/issuer.ext" -out "$work/dynamic-ca/issuer.crt" 2>/dev/null
 chmod -R a+rX "$work/config" "$work/dynamic-ca" "$work/upstream-ca"
+# The LLM providers read their vendor keys when the configuration is parsed. Dummy keys are
+# enough because requests without a valid app key are rejected before a vendor is called.
+mkdir -p "$work/llm-keys"
+printf 'ci-dummy-openai-key' >"$work/llm-keys/openai"
+printf 'ci-dummy-anthropic-key' >"$work/llm-keys/anthropic"
+chmod -R a+rX "$work/llm-keys"
 
 run_options=(
   --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 1g --cpus 1
   -v "$work/config:/etc/agentgateway:ro"
   -v "$work/dynamic-ca:/var/run/secrets/egress-proxy/dynamic-ca:ro"
   -v "$work/upstream-ca:/etc/egress-proxy/upstream-ca:ro"
+  -v "$work/llm-keys:/var/run/secrets/llm-keys:ro"
 )
 
 echo "Validating the configuration"
@@ -149,6 +156,25 @@ for url in \
   code="$(status "$url")"
   echo "$code $url"
   expect_equal "$url" "$code" "503"
+done
+
+# llm.internal resolves nowhere: the CONNECT re-entry picks the LLM gateway by port 18443.
+# The body tells the gateway's own rejection apart from a vendor's 401 for the dummy key.
+echo "Checking that the LLM listener rejects missing and wrong app keys without calling a vendor"
+llm_url="https://llm.internal:18443/v1/chat/completions"
+for key in missing wrong; do
+  headers=(-H "Content-Type: application/json")
+  if [[ "$key" == wrong ]]; then
+    headers+=(-H "Authorization: Bearer ci-wrong-key-$$")
+  fi
+  rm -f "$work/llm-body.txt"
+  code="$(curl -sS --proxy "$proxy" --cacert "$work/root.crt" --max-time 30 -o "$work/llm-body.txt" \
+    -w '%{http_code}' "${headers[@]}" --data '{"model":"fast","messages":[{"role":"user","content":"ping"}]}' \
+    "$llm_url" || true)"
+  body="$(cat "$work/llm-body.txt" 2>/dev/null || true)"
+  echo "$code $llm_url ($key key): $body"
+  expect_equal "$llm_url with a $key key" "$code" "401"
+  expect_equal "$llm_url body with a $key key" "$body" "authentication failed"
 done
 
 echo "Checking the access log"
