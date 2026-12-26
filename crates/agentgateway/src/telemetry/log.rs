@@ -1230,6 +1230,7 @@ impl RequestLog {
 			response_snapshot: None,
 			source_context: None,
 			response_bytes: 0,
+			egress: None,
 		}
 	}
 
@@ -1487,6 +1488,7 @@ pub struct RequestLog {
 	pub source_context: Option<cel::SourceContext>,
 
 	pub response_bytes: u64,
+	pub(crate) egress: Option<Box<super::egress::Access>>,
 }
 
 fn request_log_level(error: Option<&str>) -> &'static str {
@@ -1626,6 +1628,9 @@ impl Drop for DropOnLog {
 			// even when logging/tracing/metrics are disabled.
 			let end_time = Timestamp::now();
 			let duration = end_time.duration_since(&log.start);
+			if let Some(access) = &log.egress {
+				access.emit(&log, duration);
+			}
 			let enable_trace = log.tracer.is_some();
 
 			let mut llm_response: Option<LLMContext> = log
@@ -3246,6 +3251,54 @@ mod tests {
 
 	fn test_request_log() -> RequestLog {
 		test_request_log_with_registry().0
+	}
+
+	#[tokio::test]
+	async fn dynamic_ca_access_record_is_bounded_and_correlated() {
+		use crate::telemetry::egress::{Access, parent};
+		use http_body_util::BodyExt;
+
+		let valid = "00-11111111111111111111111111111111-2222222222222222-00";
+		let mut request = ::http::Request::builder()
+			.uri("/private?hidden")
+			.header("traceparent", valid)
+			.header("x-test", "hidden")
+			.body(crate::http::Body::from("<SCRIPT"))
+			.unwrap();
+		for bad in [
+			valid.replace("00-", "01-"),
+			valid.replace('1', "A"),
+			valid.replace('1', "0"),
+			valid.replace('2', "0"),
+			format!("{valid}0"),
+		] {
+			request.headers_mut().insert("traceparent", bad.parse().unwrap());
+			assert!(parent(&request).is_none());
+		}
+		request.headers_mut().insert("traceparent", valid.parse().unwrap());
+		request.headers_mut().append("traceparent", valid.parse().unwrap());
+		assert!(parent(&request).is_none());
+		request.headers_mut().insert("traceparent", valid.parse().unwrap());
+		let access = Access::start(&mut request);
+		let data = request.into_body().collect().await.unwrap().to_bytes();
+		assert_eq!(data.len(), 7);
+		let mut log = test_request_log();
+		log.method = Some(::http::Method::POST);
+		log.status = Some(::http::StatusCode::CREATED);
+		log.response_bytes = 123;
+		log.endpoint = Some(crate::types::agent::Target::Address("192.0.2.1:443".parse().unwrap()));
+		let record = access.record(&log, Duration::from_millis(4));
+		assert_eq!(record["TraceId"], "11111111111111111111111111111111");
+		assert_eq!(record["ParentSpanId"], "2222222222222222");
+		assert_ne!(record["ParentSpanId"], record["SpanId"]);
+		assert_eq!(record["SpanId"].as_str().unwrap().len(), 16);
+		assert_eq!(record["RequestContentSize"], 7);
+		assert_eq!(record["DownstreamContentSize"], 123);
+		assert_eq!(record["DownstreamStatus"], 201);
+		assert_eq!(record["DestinationIP"], "192.0.2.1");
+		assert_eq!(record["Signal"], "xss");
+		assert!(!record.to_string().contains("hidden"));
+		assert!(!record.to_string().contains("SCRIPT"));
 	}
 
 	fn metric_test_llm_request() -> llm::LLMRequest {

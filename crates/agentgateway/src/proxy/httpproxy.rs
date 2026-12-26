@@ -31,6 +31,7 @@ use crate::http::filters::{AutoHostname, BackendRequestTimeout};
 use crate::http::substrate::{ActorIdentity, EgressRequestProtocol};
 use crate::http::transformation_cel::Transformation;
 use crate::http::x_headers::TRACEPARENT;
+use crate::telemetry::egress;
 use crate::http::{
 	Authority, HeaderName, HeaderValue, Request, Response, Scheme, StatusCode, Uri, auth, filters,
 	merge_in_headers, retry,
@@ -771,7 +772,7 @@ impl HTTPProxy {
 		req
 			.extensions_mut()
 			.insert(RequestTime(start.as_datetime()));
-		let log = RequestLog::new(
+		let mut log = RequestLog::new(
 			log::CelLogging::new(
 				self.inputs.cfg.logging.clone(),
 				self.inputs.cfg.metrics.clone(),
@@ -781,6 +782,9 @@ impl HTTPProxy {
 			start,
 			tcp.clone(),
 		);
+		if is_https && req.extensions().get::<crate::transport::stream::ConnectAuthority>().is_some() {
+			log.egress = Some(Box::new(egress::Access::start(&mut req)));
+		}
 		let mut log: DropOnLog = log.into();
 
 		// Setup ResponsePolicies outside of proxy_internal, so we have can unconditionally run them even on errors
@@ -1506,7 +1510,11 @@ impl HTTPProxy {
 		}
 		log.cel.ctx().maybe_buffer_request_body(req).await;
 
-		let trace_parent = trc::TraceParent::from_request(req);
+		let trace_parent = if log.egress.is_some() {
+			egress::parent(req)
+		} else {
+			trc::TraceParent::from_request(req)
+		};
 		let (trace_sampled, trace_decision) = sampler.trace_sampled(req, trace_parent.as_ref());
 		dtrace::trace(|trace| trace.trace_sampling(trace_decision));
 		// Recorded even when unsampled so the access log can still correlate by trace id
@@ -1545,6 +1553,9 @@ impl HTTPProxy {
 			ns.set_sampled(true);
 			ns.insert_header(req);
 			log.outgoing_span = Some(ns);
+		}
+		if log.egress.is_some() {
+			egress::strip_context(req);
 		}
 		log.insert_span_writer(req.extensions_mut());
 		normalized
@@ -3316,7 +3327,18 @@ async fn make_backend_call(
 			l.request_processing_duration = Some(l.request_processing_start.elapsed());
 		}
 	});
+	// Span injection and backend policies may have added context again.
+	if log.as_ref().is_some_and(|l| l.egress.is_some()) {
+		egress::strip_context(&mut call.req);
+	}
 	let resp = upstream.call(call).await;
+	log.add(|l| {
+		if let Some(access) = &mut l.egress {
+			access.destination = resp.as_ref().ok()
+				.and_then(|r| r.extensions().get::<client::ResolvedDestination>())
+				.map(|dest| dest.0.ip());
+		}
+	});
 	if let Some(span) = span.as_deref_mut() {
 		match &resp {
 			Ok(response) => span.record_http_client_status(response.status()),

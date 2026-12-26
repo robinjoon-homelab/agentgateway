@@ -161,4 +161,33 @@ if grep -qF 'PRIVATE KEY' "$work/gateway.log"; then
   fail "the log contains private key material"
 fi
 
+python3 - "$work/gateway.log" <<'PY'
+import json
+import sys
+from ipaddress import ip_address
+
+seen = set()
+with open(sys.argv[1], encoding="utf-8") as stream:
+    for line in stream:
+        if not line.startswith("{"):
+            continue
+        event = json.loads(line)
+        if event.get("kind") != "access":
+            continue
+        host = event["RequestHost"]
+        if host in ("pypi.org", "1.1.1.1") and 200 <= event["DownstreamStatus"] < 400:
+            assert ip_address(event["SourceIP"])
+            assert ip_address(event["DestinationIP"])
+            assert event["RequestMethod"] == "GET"
+            assert event["RequestContentSize"] == 0
+            assert event["StartedAt"].endswith("Z")
+            assert not any(event[key] for key in ("TraceId", "SpanId", "ParentSpanId"))
+            if host == "pypi.org":
+                assert event["DownstreamContentSize"] > 0
+            else:
+                assert event["DestinationIP"] == host
+            seen.add(host)
+assert len(seen) == 2, "Missing inspected access records"
+PY
+
 echo "Image verification passed"
