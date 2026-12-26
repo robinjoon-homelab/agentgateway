@@ -1,3 +1,4 @@
+pub(crate) mod egress;
 pub mod log;
 pub mod log_store;
 pub mod metrics;

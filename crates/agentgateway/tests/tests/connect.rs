@@ -1513,6 +1513,9 @@ mod dynamic_ca_no_sni {
 					.uri("/foo")
 					.header(header::HOST, host)
 					.header(header::CONNECTION, "close")
+					.header("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+					.header("tracestate", "test=sample")
+					.header("baggage", "test=sample")
 					.body(Body::empty())
 					.unwrap(),
 			)
@@ -1534,6 +1537,9 @@ mod dynamic_ca_no_sni {
 				::http::Request::builder()
 					.method(Method::GET)
 					.uri(format!("https://{host}/foo"))
+					.header("traceparent", "00-11111111111111111111111111111111-2222222222222222-01")
+					.header("tracestate", "test=sample")
+					.header("baggage", "test=sample")
 					.body(Body::empty())
 					.unwrap(),
 			)
@@ -1572,7 +1578,13 @@ mod dynamic_ca_no_sni {
 			assert_eq!(tls.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
 			assert_eq!(get_http2(tls, &upstream_host).await, StatusCode::OK);
 		}
-		assert_eq!(upstream.received_requests().await.unwrap().len(), 6);
+		let requests = upstream.received_requests().await.unwrap();
+		assert_eq!(requests.len(), 6);
+		for request in requests {
+			for key in ["traceparent", "tracestate", "baggage"] {
+				assert!(!request.headers.contains_key(key));
+			}
+		}
 	}
 
 	#[tokio::test]
