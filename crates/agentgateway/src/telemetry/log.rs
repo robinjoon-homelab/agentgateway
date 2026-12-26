@@ -828,16 +828,17 @@ pub struct CelLoggingBuildInputs<'a> {
 
 #[derive(Debug)]
 pub struct DropOnLog {
-	log: Option<RequestLog>,
+	// Keep per-request telemetry outside the proxy future's size budget.
+	log: Option<Box<RequestLog>>,
 	debug_tracer: Option<dtrace::DebugTracer>,
 }
 
 impl DropOnLog {
 	pub fn as_mut(&mut self) -> Option<&mut RequestLog> {
-		self.log.as_mut()
+		self.log.as_deref_mut()
 	}
 	pub fn as_ref(&self) -> Option<&RequestLog> {
-		self.log.as_ref()
+		self.log.as_deref()
 	}
 	pub fn with(&mut self, f: impl FnOnce(&mut RequestLog)) {
 		if let Some(l) = self.log.as_mut() {
@@ -1106,7 +1107,7 @@ impl DropOnLog {
 impl From<RequestLog> for DropOnLog {
 	fn from(log: RequestLog) -> Self {
 		Self {
-			log: Some(log),
+			log: Some(Box::new(log)),
 			debug_tracer: dtrace::DebugTracer::active(),
 		}
 	}
@@ -1488,7 +1489,7 @@ pub struct RequestLog {
 	pub source_context: Option<cel::SourceContext>,
 
 	pub response_bytes: u64,
-	pub(crate) egress: Option<Box<super::egress::Access>>,
+	pub(crate) egress: Option<super::egress::Access>,
 }
 
 fn request_log_level(error: Option<&str>) -> &'static str {
@@ -1579,7 +1580,7 @@ impl Drop for DropOnLog {
 		}
 		let debug_tracer = self.debug_tracer.clone();
 		dtrace::with_trace(debug_tracer, || {
-			let Some(mut log) = self.log.take() else {
+			let Some(mut log) = self.log.take().map(|log| *log) else {
 				return;
 			};
 

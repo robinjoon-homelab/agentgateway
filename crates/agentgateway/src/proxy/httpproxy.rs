@@ -783,7 +783,7 @@ impl HTTPProxy {
 			tcp.clone(),
 		);
 		if is_https && req.extensions().get::<crate::transport::stream::ConnectAuthority>().is_some() {
-			log.egress = Some(Box::new(egress::Access::start(&mut req)));
+			log.egress = Some(egress::Access::start(&mut req));
 		}
 		let mut log: DropOnLog = log.into();
 
@@ -1510,8 +1510,8 @@ impl HTTPProxy {
 		}
 		log.cel.ctx().maybe_buffer_request_body(req).await;
 
-		let trace_parent = if log.egress.is_some() {
-			egress::parent(req)
+		let trace_parent = if let Some(access) = &log.egress {
+			access.parent.clone()
 		} else {
 			trc::TraceParent::from_request(req)
 		};

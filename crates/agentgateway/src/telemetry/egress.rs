@@ -60,7 +60,7 @@ struct Counts {
 
 #[derive(Debug)]
 pub(crate) struct Access {
-	parent: Option<TraceParent>,
+	pub(crate) parent: Option<TraceParent>,
 	counts: Arc<Counts>,
 	pub(crate) destination: Option<IpAddr>,
 }
@@ -165,5 +165,23 @@ impl Access {
 	pub(crate) fn emit(&self, log: &RequestLog, duration: Duration) {
 		let line = self.record(log, duration).to_string();
 		let _ = writeln!(std::io::stdout().lock(), "{line}");
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn dynamic_ca_scanner_limits_and_frames() {
+		let signal = AtomicUsize::new(0);
+		let mut scanner = Scanner { remaining: LIMIT, ..Default::default() };
+		scanner.scan(&[b'a'; LIMIT - 3], &signal);
+		scanner.scan(b"<script", &signal);
+		assert_eq!(signal.load(Ordering::Relaxed), 0);
+		let mut scanner = Scanner { remaining: LIMIT, ..Default::default() };
+		scanner.scan(b"%2e%2", &signal);
+		scanner.scan(b"E%2F", &signal);
+		assert_eq!(signal.load(Ordering::Relaxed), 2);
 	}
 }
