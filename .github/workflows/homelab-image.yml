@@ -56,7 +56,7 @@ env:
   BASE_VERSION: 1.8.1-homelab
   # The harness revision whose gateway configuration and CA bundle the image is verified
   # against. Pinned so that a harness change cannot silently change this check.
-  HARNESS_CONFIG_REVISION: 1007fa9286e75a5b4f2e5291382a4e9a0eb51546
+  HARNESS_CONFIG_REVISION: 2e2f2c3973f790a4f9502cc13d30abec4c9b9ebf
 
 jobs:
   policy:

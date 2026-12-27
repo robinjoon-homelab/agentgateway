@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/homelab-image.yml"
+VERIFY = ROOT / "tools/verify_headless_image.sh"
 
 
 def job(text, name):
@@ -25,6 +26,7 @@ class HomelabImageWorkflowTest(unittest.TestCase):
         cls.policy = job(cls.workflow, "policy")
         cls.build = job(cls.workflow, "build")
         cls.publish = job(cls.workflow, "publish")
+        cls.verify = VERIFY.read_text()
 
     def test_every_build_input_triggers_pull_requests_and_pushes(self):
         # Dockerfile.headless copies all of tools/, and crates/core/build.rs runs a script from it.
@@ -159,8 +161,51 @@ class HomelabImageWorkflowTest(unittest.TestCase):
 
     def test_verifies_against_a_pinned_harness_revision(self):
         self.assertRegex(self.workflow, r"HARNESS_CONFIG_REVISION: [0-9a-f]{40}\n")
+        # The harness revision that adds the LLM gateway and its vendor key files.
+        self.assertIn("HARNESS_CONFIG_REVISION: 2e2f2c3973f790a4f9502cc13d30abec4c9b9ebf\n", self.workflow)
         self.assertIn("ref: ${{ env.HARNESS_CONFIG_REVISION }}", self.build)
         self.assertNotIn("ref: main", self.build)
+
+    def test_both_gateway_runs_mount_every_deployment_volume(self):
+        options = re.search(r"(?ms)^run_options=\(\n(.*?)^\)\n", self.verify)
+        self.assertIsNotNone(options)
+        for mount in ('-v "$work/config:/etc/agentgateway:ro"',
+                      '-v "$work/dynamic-ca:/var/run/secrets/egress-proxy/dynamic-ca:ro"',
+                      '-v "$work/upstream-ca:/etc/egress-proxy/upstream-ca:ro"',
+                      '-v "$work/llm-keys:/var/run/secrets/llm-keys:ro"'):
+            self.assertEqual(options.group(1).count(f"  {mount}\n"), 1, mount)
+        self.assertIn("--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges", options.group(1))
+        self.assertIn('docker run --rm "${run_options[@]}" "$image" --validate-only', self.verify)
+        self.assertIn('docker run -d "${run_options[@]}"', self.verify)
+        # The configuration reads both vendor key files when it is parsed; they must not be empty.
+        self.assertIn("printf 'ci-dummy-openai-key' >\"$work/llm-keys/openai\"\n", self.verify)
+        self.assertIn("printf 'ci-dummy-anthropic-key' >\"$work/llm-keys/anthropic\"\n", self.verify)
+        self.assertLess(self.verify.index('"$work/llm-keys/anthropic"'), self.verify.index("run_options=("))
+
+    def test_startup_run_checks_the_llm_listener_without_a_vendor(self):
+        check = self.verify[self.verify.index("Checking that the LLM listener"):
+                            self.verify.index("Checking the access log")]
+        self.assertIn('llm_url="https://llm.internal:18443/v1/chat/completions"\n', check)
+        self.assertIn("for key in missing wrong; do\n", check)
+        self.assertIn('headers+=(-H "Authorization: Bearer ci-wrong-key-$$")', check)
+        self.assertIn('curl -sS --proxy "$proxy" --cacert "$work/root.crt"', check)
+        self.assertIn('expect_equal "$llm_url with a $key key" "$code" "401"\n', check)
+        self.assertIn('expect_equal "$llm_url body with a $key key" "$body" "authentication failed"\n', check)
+        # The LLM check runs on the started gateway, after the existing connection checks.
+        self.assertLess(self.verify.index('docker run -d "${run_options[@]}"'), self.verify.index(check))
+        self.assertLess(self.verify.index('expect_equal "$url" "$code" "503"'), self.verify.index(check))
+
+    def test_existing_connection_checks_are_kept(self):
+        for url in ("https://pypi.org/simple/pip/?$marker", "https://1.1.1.1/?$marker"):
+            self.assertIn(url, self.verify)
+        self.assertIn('[[ "$code" =~ ^[23][0-9][0-9]$ ]] || fail "$url should pass verification, got $code"',
+                      self.verify)
+        rejected = ("https://wrong.host.badssl.com/", "https://expired.badssl.com/",
+                    "https://untrusted-root.badssl.com/", "https://dv-g3b-emudhra.we-have-a-problem.com/",
+                    "https://dv-g3b-aaa-emudhra.we-have-a-problem.com/", "https://127.0.0.1/")
+        for url in rejected:
+            self.assertIn(f"  {url}", self.verify)
+        self.assertIn('expect_equal "$url" "$code" "503"\n', self.verify)
 
     def test_publishes_immutable_tags_and_checks_digests(self):
         self.assertIn("IMAGE_TAG: sha-${{ github.sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}",
